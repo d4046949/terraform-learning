@@ -18,11 +18,10 @@ jobs:
       fail-fast: false
       matrix:
         directory:
-          - .
-          - core
-          - dotnet-app
-          - profile
-          - public-api
+          - ./infrastructure/core
+          - ./infrastructure/dotnet-app
+          - ./infrastructure/profile
+          - ./infrastructure/public-api
 
     steps:
       - name: Checkout
