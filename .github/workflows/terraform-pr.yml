@@ -12,20 +12,24 @@ permissions:
 jobs:
 
   # ==========================================
-  # JOB 1 - TERRAFORM VALIDATION
+  # STAGE 1 - TERRAFORM BUILD & VALIDATION
   # ==========================================
   terraform-validation:
-    name: Terraform Validate - ${{ matrix.directory }}
+    name: Terraform Validate - ${{ matrix.name }}
     runs-on: ubuntu-latest
 
     strategy:
       fail-fast: false
       matrix:
-        directory:
-          - ./infrastructure/core
-          - ./infrastructure/dotnet-app
-          - ./infrastructure/profile
-          - ./infrastructure/public-api
+        include:
+          - name: core
+            directory: infrastructure/core
+          - name: dotnet-app
+            directory: infrastructure/dotnet-app
+          - name: profile
+            directory: infrastructure/profile
+          - name: public-api
+            directory: infrastructure/public-api
 
     steps:
       - name: Checkout
@@ -48,71 +52,26 @@ jobs:
 
 
   # ==========================================
-  # JOB 2 - CHECKOV SECURITY SCANNING
-  # ==========================================
-  checkov-security:
-    name: Checkov Security - ${{ matrix.directory }}
-    runs-on: ubuntu-latest
-
-    strategy:
-      fail-fast: false
-      matrix:
-        directory:
-          - ./infrastructure/core
-          - ./infrastructure/dotnet-app
-          - ./infrastructure/profile
-          - ./infrastructure/public-api
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install Checkov
-        run: |
-          python -m venv .venv
-          .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/pip install checkov
-
-      - name: Checkov Terraform Scan
-        id: checkov
-        run: |
-          .venv/bin/checkov \
-            --directory "${{ matrix.directory }}" \
-            --framework terraform \
-            --output cli \
-            --output json \
-            --output-file-path console,checkov-report.json
-
-      - name: Upload Checkov Report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: checkov-${{ matrix.directory }}
-          path: checkov-report.json
-          if-no-files-found: ignore
-          retention-days: 30
-
-
-  # ==========================================
-  # JOB 3 - TRIVY SECURITY SCANNING
+  # STAGE 2 - TRIVY SECURITY SCANNING
+  # Runs only when Terraform validation passes
   # ==========================================
   trivy-security:
-    name: Trivy Security - ${{ matrix.directory }}
+    name: Trivy Security - ${{ matrix.name }}
+    needs: terraform-validation
     runs-on: ubuntu-latest
 
     strategy:
       fail-fast: false
       matrix:
-        directory:
-          - ./infrastructure/core
-          - ./infrastructure/dotnet-app
-          - ./infrastructure/profile
-          - ./infrastructure/public-api
+        include:
+          - name: core
+            directory: infrastructure/core
+          - name: dotnet-app
+            directory: infrastructure/dotnet-app
+          - name: profile
+            directory: infrastructure/profile
+          - name: public-api
+            directory: infrastructure/public-api
 
     steps:
       - name: Checkout
@@ -134,7 +93,64 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: trivy-${{ matrix.directory }}
+          name: trivy-${{ matrix.name }}
           path: trivy-results.sarif
+          if-no-files-found: ignore
+          retention-days: 30
+
+
+  # ==========================================
+  # STAGE 3 - CHECKOV AZURE SECURITY SCANNING
+  # Runs only when Terraform validation passes
+  # ==========================================
+  checkov-security:
+    name: Checkov Security - ${{ matrix.name }}
+    needs: terraform-validation
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: core
+            directory: infrastructure/core
+          - name: dotnet-app
+            directory: infrastructure/dotnet-app
+          - name: profile
+            directory: infrastructure/profile
+          - name: public-api
+            directory: infrastructure/public-api
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Checkov
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/pip install checkov
+
+      - name: Checkov Terraform Security Scan
+        id: checkov
+        run: |
+          .venv/bin/checkov \
+            --directory "${{ matrix.directory }}" \
+            --framework terraform \
+            --output cli \
+            --output json \
+            --output-file-path console,checkov-report.json
+
+      - name: Upload Checkov Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: checkov-${{ matrix.name }}
+          path: checkov-report.json
           if-no-files-found: ignore
           retention-days: 30
