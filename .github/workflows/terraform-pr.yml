@@ -15,6 +15,9 @@ jobs:
   # STAGE 1 - TERRAFORM BUILD & VALIDATION
   # ==========================================
   terraform-validation:
+    permissions:
+      contents: read
+      id-token: write
     name: Terraform Validate - ${{ matrix.name }}
     runs-on: ubuntu-latest
 
@@ -34,6 +37,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Azure Login using OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v4
