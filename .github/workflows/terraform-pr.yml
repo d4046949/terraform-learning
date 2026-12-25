@@ -10,6 +10,10 @@ permissions:
   contents: read
 
 jobs:
+
+  # ==========================================
+  # JOB 1 - TERRAFORM VALIDATION
+  # ==========================================
   terraform-validation:
     name: Terraform Validate - ${{ matrix.directory }}
     runs-on: ubuntu-latest
@@ -31,9 +35,7 @@ jobs:
         uses: hashicorp/setup-terraform@v4
 
       - name: Terraform Format
-        run: |
-           terraform fmt -recursive
-           terraform fmt -check -recursive
+        run: terraform fmt -check -recursive
         working-directory: ${{ matrix.directory }}
 
       - name: Terraform Init
@@ -44,22 +46,77 @@ jobs:
         run: terraform validate -no-color
         working-directory: ${{ matrix.directory }}
 
-        # 6. Install Checkov
+
+  # ==========================================
+  # JOB 2 - CHECKOV SECURITY SCANNING
+  # ==========================================
+  checkov-security:
+    name: Checkov Security - ${{ matrix.directory }}
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        directory:
+          - ./infrastructure/core
+          - ./infrastructure/dotnet-app
+          - ./infrastructure/profile
+          - ./infrastructure/public-api
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Install Checkov
         run: |
-          python -m pip install --upgrade pip
-          pip install checkov
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/pip install checkov
 
-      
       - name: Checkov Terraform Scan
         id: checkov
         run: |
-          checkov \
+          .venv/bin/checkov \
             --directory "${{ matrix.directory }}" \
             --framework terraform \
             --output cli \
             --output json \
             --output-file-path console,checkov-report.json
+
+      - name: Upload Checkov Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: checkov-${{ matrix.directory }}
+          path: checkov-report.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+
+  # ==========================================
+  # JOB 3 - TRIVY SECURITY SCANNING
+  # ==========================================
+  trivy-security:
+    name: Trivy Security - ${{ matrix.directory }}
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        directory:
+          - ./infrastructure/core
+          - ./infrastructure/dotnet-app
+          - ./infrastructure/profile
+          - ./infrastructure/public-api
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
       - name: Trivy Security Scan
         id: trivy
@@ -72,3 +129,12 @@ jobs:
           format: sarif
           output: trivy-results.sarif
           exit-code: '1'
+
+      - name: Upload Trivy Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-${{ matrix.directory }}
+          path: trivy-results.sarif
+          if-no-files-found: ignore
+          retention-days: 30
