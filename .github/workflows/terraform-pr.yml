@@ -50,11 +50,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install checkov
 
+      
       - name: Checkov Terraform Scan
-        continue-on-error: true
+        id: checkov
         run: |
           checkov \
-            --directory ${{ matrix.directory }} \
+            --directory "${{ matrix.directory }}" \
             --framework terraform \
             --output cli \
             --output json \
@@ -65,7 +66,7 @@ jobs:
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: config
-          scan-ref: infra
+          scan-ref: ${{ matrix.directory }}
           scanners: misconfig,secret
           severity: HIGH,CRITICAL
           format: sarif
