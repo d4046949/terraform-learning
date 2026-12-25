@@ -35,8 +35,6 @@ resource "azurerm_linux_web_app" "app" {
     XDT_MicrosoftApplicationInsights_Mode       = "recommended"
     XDT_MicrosoftApplicationInsights_PreemptSdk = "1"
   }
-
-
 }
 
 resource "azurerm_linux_web_app_slot" "staging" {
