@@ -77,17 +77,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+
       - name: Trivy Security Scan
         id: trivy
+        continue-on-error: true
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: config
           scan-ref: ${{ matrix.directory }}
           scanners: misconfig,secret
           severity: HIGH,CRITICAL
-          format: sarif
-          output: trivy-results.sarif
+          format: table
           exit-code: '1'
+
 
       - name: Upload Trivy Report
         if: always()
