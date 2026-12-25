@@ -56,14 +56,12 @@ jobs:
           checkov \
             --directory ${{ matrix.directory }} \
             --framework terraform \
-            --soft-fail \
             --output cli \
             --output json \
             --output-file-path console,checkov-report.json
 
       - name: Trivy Security Scan
         id: trivy
-        continue-on-error: true
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: config
