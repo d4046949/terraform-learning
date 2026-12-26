@@ -1,6 +1,6 @@
 variable "app_name" {
   type    = string
-  default = "my-dotnet-app"
+  default = "jr01-public-api"
 }
 
 variable "environment" {
