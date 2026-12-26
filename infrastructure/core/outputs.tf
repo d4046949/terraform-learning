@@ -38,14 +38,14 @@ output "key_subnet_id" {
   value = azurerm_subnet.kv.id
 }
 
-output log_analytics_workspace_id {
-    value = azurerm_log_analytics_workspace.core.id
+output "log_analytics_workspace_id" {
+  value = azurerm_log_analytics_workspace.core.id
 }
 
-output log_analytics_workspace_name {
-    value = azurerm_log_analytics_workspace.core.name
+output "log_analytics_workspace_name" {
+  value = azurerm_log_analytics_workspace.core.name
 }
 
-output  azurerm_app_configuration_id{
-    value =  azurerm_app_configuration.core.id
+output "azurerm_app_configuration_id" {
+  value = azurerm_app_configuration.core.id
 }
