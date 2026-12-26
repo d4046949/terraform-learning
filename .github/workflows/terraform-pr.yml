@@ -99,7 +99,8 @@ jobs:
           scan-ref: ${{ matrix.directory }}
           scanners: misconfig,secret
           severity: HIGH,CRITICAL
-          format: table
+          format: sarif
+          output: trivy-results.sarif
           exit-code: '1'
 
 
@@ -181,6 +182,9 @@ jobs:
       - terraform-validation
       - trivy-security
       - checkov-security
+
+    if: always() && needs.terraform-validation.result == 'success'
+    
     runs-on: ubuntu-latest
     environment: test
 
