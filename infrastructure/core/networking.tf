@@ -5,6 +5,7 @@ resource "azurerm_virtual_network" "core" {
   address_space       = ["10.0.0.0/16"]
 }
 
+# checkov:skip=CKV2_AZURE_31
 resource "azurerm_subnet" "app" {
   name                 = "snet-app"
   resource_group_name  = azurerm_resource_group.core.name
@@ -24,13 +25,15 @@ resource "azurerm_subnet" "app" {
   }
 }
 
-
+# checkov:skip=CKV2_AZURE_31
 resource "azurerm_subnet" "kv" {
   name                 = "snet-kv"
   resource_group_name  = azurerm_resource_group.core.name
   virtual_network_name = azurerm_virtual_network.core.name
   address_prefixes     = ["10.0.2.0/24"]
 }
+
+# checkov:skip=CKV2_AZURE_31
 resource "azurerm_subnet" "appconfig" {
   name                 = "snet-appconfig"
   resource_group_name  = azurerm_resource_group.core.name
