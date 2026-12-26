@@ -5,39 +5,490 @@ on:
   pull_request:
     branches:
       - main
-    paths:
-      - 'infrastructure/**'
-      - '.github/workflows/terraform-pr.yml'
 
 permissions:
   contents: read
 
 jobs:
+
+
+  # ==========================================
+  # STAGE 1 - TERRAFORM BUILD & VALIDATION
+  # ==========================================
   terraform-validation:
-    name: Terraform Validation
+    environment: test
+    permissions:
+      contents: read
+      id-token: write
+    name: Terraform Validate - ${{ matrix.name }}
     runs-on: ubuntu-latest
 
-    defaults:
-      run:
-        working-directory: ./infrastructure
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: core
+            directory: infrastructure/core
+          - name: dotnet-app
+            directory: infrastructure/dotnet-app
+          - name: profile
+            directory: infrastructure/profile
+          - name: public-api
+            directory: infrastructure/public-api
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Azure Login using OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v4
-        with:
-          terraform_version: "1.9.8"
 
-      - name: Terraform Format Check
+      - name: Terraform Format
         run: terraform fmt -check -recursive
+        working-directory: ${{ matrix.directory }}
 
       - name: Terraform Init
         run: terraform init -backend=false -input=false
+        working-directory: ${{ matrix.directory }}
 
       - name: Terraform Validate
         run: terraform validate -no-color
+        working-directory: ${{ matrix.directory }}
+
+
+  # ==========================================
+  # STAGE 2 - TRIVY SECURITY SCANNING
+  # Runs only when Terraform validation passes
+  # ==========================================
+  trivy-security:
+    name: Trivy Security - ${{ matrix.name }}
+    needs: terraform-validation
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: core
+            directory: infrastructure/core
+          - name: dotnet-app
+            directory: infrastructure/dotnet-app
+          - name: profile
+            directory: infrastructure/profile
+          - name: public-api
+            directory: infrastructure/public-api
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+
+      - name: Trivy Security Scan
+        id: trivy
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: config
+          scan-ref: ${{ matrix.directory }}
+          scanners: misconfig,secret
+          severity: HIGH,CRITICAL
+          format: sarif
+          output: trivy-results.sarif
+          exit-code: '1'
+
+
+      - name: Upload Trivy Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-${{ matrix.name }}
+          path: trivy-results.sarif
+          if-no-files-found: ignore
+          retention-days: 30
+
+
+  # ==========================================
+  # STAGE 3 - CHECKOV AZURE SECURITY SCANNING
+  # Runs only when Terraform validation passes
+  # ==========================================
+  checkov-security:
+    name: Checkov Security - ${{ matrix.name }}
+    needs: terraform-validation
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: core
+            directory: infrastructure/core
+          - name: dotnet-app
+            directory: infrastructure/dotnet-app
+          - name: profile
+            directory: infrastructure/profile
+          - name: public-api
+            directory: infrastructure/public-api
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Checkov
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/pip install checkov
+
+      
+
+      - name: Checkov Terraform Security Scan
+        id: checkov
+        continue-on-error: true
+        run: |
+          .venv/bin/checkov \
+            --directory "${{ matrix.directory }}" \
+            --framework terraform \
+            --output cli \
+            --output json \
+            --output-file-path console,checkov-report.json
+
+      - name: Generate Checkov Severity Report
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          report_file = Path("checkov-report.json")
+          output_file = Path("checkov-summary.md")
+
+          if not report_file.exists():
+              output_file.write_text(
+                  "## Checkov Report\n\nNo JSON report was generated.\n"
+              )
+          else:
+              data = json.loads(report_file.read_text())
+              results = data.get("results", {})
+              failed = results.get("failed_checks", [])
+              summary = data.get("summary", {})
+
+              def cell(value):
+                  return str(value or "N/A").replace("|", "\\|").replace("\n", " ")
+
+              groups = {
+                  "CRITICAL": [],
+                  "HIGH": [],
+                  "MEDIUM": [],
+                  "LOW": [],
+                  "UNASSIGNED": []
+              }
+
+              for check in failed:
+                  severity = str(check.get("severity") or "UNASSIGNED").upper()
+                  if severity not in groups:
+                      severity = "UNASSIGNED"
+                  groups[severity].append(check)
+
+              lines = [
+                  "## Checkov Security Report",
+                  "",
+                  f"**Module:** `${{ matrix.name }}`",
+                  "",
+                  "| Metric | Count |",
+                  "|---|---:|",
+                  f"| Passed | {summary.get('passed', 0)} |",
+                  f"| Failed | {summary.get('failed', len(failed))} |",
+                  f"| Skipped | {summary.get('skipped', 0)} |",
+                  "",
+              ]
+
+              for severity, checks in groups.items():
+                  if not checks:
+                      continue
+
+                  lines.extend([
+                      f"### {severity} ({len(checks)})",
+                      "",
+                      "| Policy | Check ID | Resource | Location |",
+                      "|---|---|---|---|"
+                  ])
+
+                  for check in checks:
+                      file_path = check.get("file_path", "N/A")
+                      line_range = check.get("file_line_range")
+                      location = file_path
+
+                      if line_range:
+                          location += f":{line_range[0]}"
+
+                      lines.append(
+                          f"| {cell(check.get('check_name'))} "
+                          f"| {cell(check.get('check_id'))} "
+                          f"| {cell(check.get('resource'))} "
+                          f"| {cell(location)} |"
+                      )
+
+                  lines.append("")
+
+              if not failed:
+                  lines.append("**No failed security policies found.**")
+
+              output_file.write_text("\n".join(lines) + "\n")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary_file:
+              summary_file.write(output_file.read_text())
+          PY
+
+      - name: Upload Checkov Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: checkov-${{ matrix.name }}
+          path: |
+            checkov-report.json
+            checkov-summary.md
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Enforce Checkov Security Policies
+        if: always()
+        run: |
+          if [ "${{ steps.checkov.outcome }}" != "success" ]; then
+            echo "Checkov security scan failed."
+            exit 1
+          fi
+
+
+  # ==========================================
+  # STAGE 4 - TERRAFORM PLAN
+  # Generates proposed infrastructure changes
+  # Never applies changes
+  # ==========================================
+  terraform-plan:
+    name: Terraform Plan - ${{ matrix.name }}
+    needs:
+      - terraform-validation
+      - trivy-security
+      - checkov-security
+
+    if: always() && needs.terraform-validation.result == 'success'
+
+    runs-on: ubuntu-latest
+    environment: test
+
+    permissions:
+      contents: read
+      id-token: write
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: core
+            directory: infrastructure/core
+          - name: dotnet-app
+            directory: infrastructure/dotnet-app
+          - name: profile
+            directory: infrastructure/profile
+          - name: public-api
+            directory: infrastructure/public-api
+
+    env:
+      ARM_USE_OIDC: true
+      ARM_USE_AZUREAD: true
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Azure Login using OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4
+
+      - name: Terraform Init
+        run: terraform init -input=false
+        working-directory: ${{ matrix.directory }}
 
       - name: Terraform Plan
-        run: echo "Add authenticated Terraform Plan here"
+        id: plan
+        working-directory: ${{ matrix.directory }}
+        shell: bash
+        run: |
+          set +e
+          terraform plan \
+            -no-color \
+            -input=false \
+            -lock-timeout=5m > plan-output.txt 2>&1
+
+          PLAN_EXIT_CODE=$?
+          set -e
+
+          {
+            echo "## Terraform Plan: ${{ matrix.name }}"
+            echo ""
+
+            if [ "$PLAN_EXIT_CODE" -eq 0 ]; then
+              echo "**Result:** Plan completed successfully."
+            else
+              echo "**Result:** Plan failed."
+            fi
+
+            echo ""
+            echo "<details>"
+            echo "<summary>View Terraform plan output</summary>"
+            echo ""
+            echo '```text'
+            head -c 12000 plan-output.txt
+            echo ""
+            echo '```'
+            echo "</details>"
+          } > report.md
+
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+
+          exit "$PLAN_EXIT_CODE"
+
+      - name: Upload Terraform Plan Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-plan-${{ matrix.name }}
+          path: ${{ matrix.directory }}/report.md
+          if-no-files-found: ignore
+          retention-days: 7
+
+
+  # ==========================================
+  # STAGE 5 - PULL REQUEST SUMMARY
+  # Creates or updates one PR comment
+  # ==========================================
+  terraform-pr-summary:
+    name: Terraform PR Summary
+    needs:
+      - terraform-validation
+      - trivy-security
+      - checkov-security
+      - terraform-plan
+
+    if: always() && needs.terraform-validation.result == 'success'
+
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+
+    steps:
+      - name: Download Terraform Plan Reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: terraform-plan-*
+          path: plan-reports
+
+      - name: Create or Update PR Comment
+        uses: actions/github-script@v7
+        env:
+          VALIDATION_RESULT: ${{ needs.terraform-validation.result }}
+          TRIVY_RESULT: ${{ needs.trivy-security.result }}
+          CHECKOV_RESULT: ${{ needs.checkov-security.result }}
+          PLAN_RESULT: ${{ needs.terraform-plan.result }}
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+
+            const marker = '<!-- terraform-plan-report -->';
+            const reportDir = 'plan-reports';
+
+            let reports = [];
+
+            if (fs.existsSync(reportDir)) {
+              const folders = fs.readdirSync(reportDir);
+
+              for (const folder of folders) {
+                const reportPath = path.join(reportDir, folder, 'report.md');
+
+                if (fs.existsSync(reportPath)) {
+                  reports.push(fs.readFileSync(reportPath, 'utf8'));
+                }
+              }
+            }
+
+            const status = value =>
+              value === 'success' ? '✅ Passed' :
+              value === 'failure' ? '❌ Failed' :
+              value === 'skipped' ? '⏭️ Skipped' :
+              `⚠️ ${value}`;
+
+            let body = `${marker}
+
+            ## Terraform PR Validation
+
+            | Stage | Result |
+            |---|---|
+            | Terraform validation | ${status(process.env.VALIDATION_RESULT)} |
+            | Trivy security | ${status(process.env.TRIVY_RESULT)} |
+            | Checkov security | ${status(process.env.CHECKOV_RESULT)} |
+            | Terraform Plan | ${status(process.env.PLAN_RESULT)} |
+
+            ## Terraform Plan Reports
+
+            `;
+
+            body += reports.length
+              ? reports.join('\n\n---\n\n')
+              : 'No Terraform plan reports were generated.';
+
+            body += '\n\n_No infrastructure changes have been applied by this workflow._';
+
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+
+            const comments = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number
+            });
+
+            const existingComment = comments.data.find(comment =>
+              comment.body.includes(marker)
+            );
+
+            if (existingComment) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existingComment.id,
+                body
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body
+              });
+            }

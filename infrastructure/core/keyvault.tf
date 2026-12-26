@@ -17,13 +17,13 @@ resource "azurerm_private_dns_zone" "keyvault" {
 }
 
 
-resource "azurerm_private_dns_zone_virtual_network_link" "keyvault" {
-  name                  = "link-keyvault-${var.environment}"
-  resource_group_name   = azurerm_resource_group.core.name
-  private_dns_zone_name = azurerm_private_dns_zone.keyvault.name
-  virtual_network_id    = azurerm_virtual_network.core.id
-  registration_enabled  = false
-}
+# resource "azurerm_private_dns_zone_virtual_network_link" "keyvault" {
+#   name                  = "link-keyvault-${var.environment}"
+#   resource_group_name   = azurerm_resource_group.core.name
+#   private_dns_zone_name = azurerm_private_dns_zone.keyvault.name
+#   virtual_network_id    = azurerm_virtual_network.core.id
+#   registration_enabled  = false
+# }
 
 
 resource "azurerm_private_endpoint" "keyvault" {
