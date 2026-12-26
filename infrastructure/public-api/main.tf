@@ -1,5 +1,5 @@
 resource "azurerm_resource_group" "app" {
-  name     = "rg-web-app2-jr-01-${var.environment}"
+  name     = "rg-web-publicapi-jr-01-${var.environment}"
   location = data.terraform_remote_state.core.outputs.location
 }
 
