@@ -4,8 +4,6 @@ resource "azurerm_service_plan" "core" {
   resource_group_name = azurerm_resource_group.core.name
 
   os_type  = "Linux"
-  sku_name = "P1v3"
+  sku_name = "S1"
 
-  worker_count           = 2
-  zone_balancing_enabled = true
 }
