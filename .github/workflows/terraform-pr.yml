@@ -177,7 +177,10 @@ jobs:
   # ==========================================
   terraform-plan:
     name: Terraform Plan - ${{ matrix.name }}
-    needs: terraform-validation
+    needs:
+      - terraform-validation
+      - trivy-security
+      - checkov-security
     runs-on: ubuntu-latest
     environment: test
 
