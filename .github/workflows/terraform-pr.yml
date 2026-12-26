@@ -263,6 +263,14 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+      - name: Enforce Checkov Security Policies
+        if: always()
+        run: |
+          if [ "${{ steps.checkov.outcome }}" != "success" ]; then
+            echo "Checkov security scan failed."
+            exit 1
+          fi
+
 
   # ==========================================
   # STAGE 4 - TERRAFORM PLAN
