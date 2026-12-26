@@ -6,9 +6,18 @@ resource "azurerm_app_configuration" "core" {
 
   public_network_access = "Disabled"
 
+  # CKV_AZURE_184
+  local_auth_enabled = false
+
+  # CKV_AZURE_187
+  purge_protection_enabled = true
+
   identity {
     type = "SystemAssigned"
   }
+
+  # Microsoft-managed encryption is used by default.
+  # checkov:skip=CKV_AZURE_186:Microsoft-managed encryption is accepted by organisational security policy.
 }
 
 resource "azurerm_private_dns_zone" "appconfig" {

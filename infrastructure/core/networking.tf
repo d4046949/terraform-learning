@@ -37,3 +37,25 @@ resource "azurerm_subnet" "appconfig" {
   virtual_network_name = azurerm_virtual_network.core.name
   address_prefixes     = ["10.0.3.0/24"]
 }
+
+
+# NSG for App Service subnet
+resource "azurerm_network_security_group" "app" {
+  name                = "nsg-app-${var.environment}"
+  location            = azurerm_resource_group.core.location
+  resource_group_name = azurerm_resource_group.core.name
+}
+
+# NSG for Key Vault subnet
+resource "azurerm_network_security_group" "kv" {
+  name                = "nsg-kv-${var.environment}"
+  location            = azurerm_resource_group.core.location
+  resource_group_name = azurerm_resource_group.core.name
+}
+
+# NSG for App Configuration subnet
+resource "azurerm_network_security_group" "appconfig" {
+  name                = "nsg-appconfig-${var.environment}"
+  location            = azurerm_resource_group.core.location
+  resource_group_name = azurerm_resource_group.core.name
+}
