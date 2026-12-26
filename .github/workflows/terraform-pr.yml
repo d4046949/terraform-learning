@@ -11,43 +11,11 @@ permissions:
 
 jobs:
 
-  detect-changes:
-    name: Detect Terraform Changes
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
-
-    outputs:
-      core: ${{ steps.filter.outputs.core }}
-      dotnet-app: ${{ steps.filter.outputs.dotnet-app }}
-      profile: ${{ steps.filter.outputs.profile }}
-      public-api: ${{ steps.filter.outputs.public-api }}
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dorny/paths-filter@v3
-        id: filter
-        with:
-          filters: |
-            core:
-              - 'infrastructure/core/**'
-
-            dotnet-app:
-              - 'infrastructure/dotnet-app/**'
-
-            profile:
-              - 'infrastructure/profile/**'
-
-            public-api:
-              - 'infrastructure/public-api/**'
 
   # ==========================================
   # STAGE 1 - TERRAFORM BUILD & VALIDATION
   # ==========================================
   terraform-validation:
-    needs: detect-changes
     environment: test
     permissions:
       contents: read

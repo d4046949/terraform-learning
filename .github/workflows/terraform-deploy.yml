@@ -1,0 +1,485 @@
+
+name: Terraform Deployment
+
+on:
+  push:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+# Prevent overlapping deployments to the test environment.
+concurrency:
+  group: terraform-test-deployment
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+
+  # ==========================================
+  # STAGE 0 - DEPLOYMENT GUARD
+  # Only allow deployments from main
+  # ==========================================
+  deployment-guard:
+    name: Verify Deployment Branch
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Verify main branch
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::Terraform deployments are only permitted from main."
+            exit 1
+          fi
+
+          echo "Deployment branch verified: main"
+
+
+  # ==========================================
+  # STAGE 1 - TERRAFORM VALIDATION
+  # ==========================================
+  terraform-validation:
+    name: Terraform Validate - ${{ matrix.name }}
+    needs: deployment-guard
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: core
+            directory: infrastructure/core
+          - name: dotnet-app
+            directory: infrastructure/dotnet-app
+          - name: profile
+            directory: infrastructure/profile
+          - name: public-api
+            directory: infrastructure/public-api
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4
+
+      - name: Terraform Format
+        run: terraform fmt -check -recursive
+        working-directory: ${{ matrix.directory }}
+
+      - name: Terraform Init
+        run: terraform init -backend=false -input=false
+        working-directory: ${{ matrix.directory }}
+
+      - name: Terraform Validate
+        run: terraform validate -no-color
+        working-directory: ${{ matrix.directory }}
+
+
+  # ==========================================
+  # STAGE 2 - TRIVY SECURITY SCANNING
+  # ==========================================
+  trivy-security:
+    name: Trivy Security - ${{ matrix.name }}
+    needs:
+      - deployment-guard
+      - terraform-validation
+
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: core
+            directory: infrastructure/core
+          - name: dotnet-app
+            directory: infrastructure/dotnet-app
+          - name: profile
+            directory: infrastructure/profile
+          - name: public-api
+            directory: infrastructure/public-api
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Trivy Security Scan
+        id: trivy
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: config
+          scan-ref: ${{ matrix.directory }}
+          scanners: misconfig,secret
+          severity: HIGH,CRITICAL
+          format: sarif
+          output: trivy-results.sarif
+          exit-code: '1'
+
+      - name: Upload Trivy Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-${{ matrix.name }}
+          path: trivy-results.sarif
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Enforce Trivy Security Policies
+        if: always()
+        env:
+          TRIVY_OUTCOME: ${{ steps.trivy.outcome }}
+        run: |
+          if [ "$TRIVY_OUTCOME" != "success" ]; then
+            echo "::error::Trivy security scan failed."
+            exit 1
+          fi
+
+
+  # ==========================================
+  # STAGE 3 - CHECKOV SECURITY SCANNING
+  # ==========================================
+  checkov-security:
+    name: Checkov Security - ${{ matrix.name }}
+    needs:
+      - deployment-guard
+      - terraform-validation
+
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: core
+            directory: infrastructure/core
+          - name: dotnet-app
+            directory: infrastructure/dotnet-app
+          - name: profile
+            directory: infrastructure/profile
+          - name: public-api
+            directory: infrastructure/public-api
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Checkov
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/pip install checkov
+
+      - name: Checkov Terraform Security Scan
+        id: checkov
+        continue-on-error: true
+        run: |
+          .venv/bin/checkov \
+            --directory "${{ matrix.directory }}" \
+            --framework terraform \
+            --output cli \
+            --output json \
+            --output-file-path console,checkov-report.json
+
+      - name: Generate Checkov Severity Report
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          report_file = Path("checkov-report.json")
+          output_file = Path("checkov-summary.md")
+
+          lines = [
+              "## Checkov Security Report",
+              "",
+              "**Module:** ${{ matrix.name }}",
+              ""
+          ]
+
+          if not report_file.exists():
+              lines.append("No JSON report was generated.")
+          else:
+              try:
+                  data = json.loads(report_file.read_text())
+                  results = data.get("results", {})
+                  failed = results.get("failed_checks", [])
+                  summary = data.get("summary", {})
+
+                  lines.extend([
+                      "| Metric | Count |",
+                      "|---|---:|",
+                      f"| Passed | {summary.get('passed', 0)} |",
+                      f"| Failed | {summary.get('failed', len(failed))} |",
+                      f"| Skipped | {summary.get('skipped', 0)} |",
+                      ""
+                  ])
+
+                  groups = {
+                      "CRITICAL": [],
+                      "HIGH": [],
+                      "MEDIUM": [],
+                      "LOW": [],
+                      "UNASSIGNED": []
+                  }
+
+                  for check in failed:
+                      severity = str(
+                          check.get("severity") or "UNASSIGNED"
+                      ).upper()
+
+                      if severity not in groups:
+                          severity = "UNASSIGNED"
+
+                      groups[severity].append(check)
+
+                  def cell(value):
+                      return str(value or "N/A").replace(
+                          "|", "\\|"
+                      ).replace("\n", " ")
+
+                  for severity, checks in groups.items():
+                      if not checks:
+                          continue
+
+                      lines.extend([
+                          f"### {severity} ({len(checks)})",
+                          "",
+                          "| Policy | Check ID | Resource | Location |",
+                          "|---|---|---|---|"
+                      ])
+
+                      for check in checks:
+                          file_path = check.get("file_path", "N/A")
+                          line_range = check.get("file_line_range")
+
+                          location = file_path
+
+                          if line_range:
+                              location += f":{line_range[0]}"
+
+                          lines.append(
+                              f"| {cell(check.get('check_name'))} "
+                              f"| {cell(check.get('check_id'))} "
+                              f"| {cell(check.get('resource'))} "
+                              f"| {cell(location)} |"
+                          )
+
+                      lines.append("")
+
+                  if not failed:
+                      lines.append(
+                          "**No failed security policies found.**"
+                      )
+
+              except (json.JSONDecodeError, AttributeError) as error:
+                  lines.append(f"Unable to parse Checkov report: {error}")
+
+          output_file.write_text("\n".join(lines) + "\n")
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"], "a"
+          ) as summary_file:
+              summary_file.write(output_file.read_text())
+          PY
+
+      - name: Upload Checkov Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: checkov-${{ matrix.name }}
+          path: |
+            checkov-report.json
+            checkov-summary.md
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Enforce Checkov Security Policies
+        if: always()
+        env:
+          CHECKOV_OUTCOME: ${{ steps.checkov.outcome }}
+        run: |
+          if [ "$CHECKOV_OUTCOME" != "success" ]; then
+            echo "::error::Checkov security scan failed."
+            exit 1
+          fi
+
+
+  # ==========================================
+  # STAGE 4 - TERRAFORM DEPLOYMENT
+  # Plan and apply the exact same saved plan
+  # Only runs when ALL previous checks pass
+  # ==========================================
+  terraform-deploy:
+    name: Terraform Deploy - ${{ matrix.name }}
+
+    needs:
+      - deployment-guard
+      - terraform-validation
+      - trivy-security
+      - checkov-security
+
+    runs-on: ubuntu-latest
+    environment: test
+
+    permissions:
+      contents: read
+      id-token: write
+
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - name: core
+            directory: infrastructure/core
+          - name: dotnet-app
+            directory: infrastructure/dotnet-app
+          - name: profile
+            directory: infrastructure/profile
+          - name: public-api
+            directory: infrastructure/public-api
+
+    env:
+      ARM_USE_OIDC: true
+      ARM_USE_AZUREAD: true
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Azure Login using OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4
+
+      - name: Terraform Init
+        working-directory: ${{ matrix.directory }}
+        run: |
+          terraform init \
+            -input=false
+
+      # ------------------------------------------
+      # TERRAFORM PLAN
+      # ------------------------------------------
+      - name: Terraform Plan
+        id: plan
+        working-directory: ${{ matrix.directory }}
+        run: |
+          terraform plan \
+            -out=tfplan \
+            -input=false \
+            -lock-timeout=5m
+
+      # ------------------------------------------
+      # TERRAFORM APPLY
+      # Applies the exact saved plan
+      # ------------------------------------------
+      - name: Terraform Apply
+        id: apply
+        working-directory: ${{ matrix.directory }}
+        run: |
+          terraform apply \
+            -auto-approve \
+            -input=false \
+            tfplan
+
+      # ------------------------------------------
+      # MODULE DEPLOYMENT SUMMARY
+      # ------------------------------------------
+      - name: Module Deployment Summary
+        if: always()
+        env:
+          MODULE_NAME: ${{ matrix.name }}
+          PLAN_OUTCOME: ${{ steps.plan.outcome }}
+          APPLY_OUTCOME: ${{ steps.apply.outcome }}
+        run: |
+          {
+            echo "## Terraform Deployment: ${MODULE_NAME}"
+            echo ""
+
+            if [ "$PLAN_OUTCOME" = "success" ] && \
+               [ "$APPLY_OUTCOME" = "success" ]; then
+              echo "**Result:** Deployment successful."
+            else
+              echo "**Result:** Deployment failed or was not completed."
+            fi
+
+            echo ""
+            echo "| Stage | Result |"
+            echo "|---|---|"
+            echo "| Terraform Plan | ${PLAN_OUTCOME} |"
+            echo "| Terraform Apply | ${APPLY_OUTCOME} |"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+
+  # ==========================================
+  # STAGE 5 - DEPLOYMENT SUMMARY
+  # ==========================================
+  deployment-summary:
+    name: Terraform Deployment Summary
+
+    needs:
+      - deployment-guard
+      - terraform-validation
+      - trivy-security
+      - checkov-security
+      - terraform-deploy
+
+    if: always()
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Generate Deployment Summary
+        env:
+          GUARD_RESULT: ${{ needs.deployment-guard.result }}
+          VALIDATION_RESULT: ${{ needs.terraform-validation.result }}
+          TRIVY_RESULT: ${{ needs.trivy-security.result }}
+          CHECKOV_RESULT: ${{ needs.checkov-security.result }}
+          DEPLOY_RESULT: ${{ needs.terraform-deploy.result }}
+        run: |
+          status() {
+            case "$1" in
+              success) echo "✅ Passed" ;;
+              failure) echo "❌ Failed" ;;
+              skipped) echo "⏭️ Skipped" ;;
+              cancelled) echo "🚫 Cancelled" ;;
+              *) echo "⚠️ $1" ;;
+            esac
+          }
+
+          {
+            echo "# Terraform Deployment Summary"
+            echo ""
+            echo "| Stage | Result |"
+            echo "|---|---|"
+            echo "| Deployment guard | $(status "$GUARD_RESULT") |"
+            echo "| Terraform validation | $(status "$VALIDATION_RESULT") |"
+            echo "| Trivy security | $(status "$TRIVY_RESULT") |"
+            echo "| Checkov security | $(status "$CHECKOV_RESULT") |"
+            echo "| Terraform deployment | $(status "$DEPLOY_RESULT") |"
+            echo ""
+            echo "Target environment: **test**"
+            echo ""
+            echo "_No deployment is permitted unless all validation and security checks pass._"
+          } >> "$GITHUB_STEP_SUMMARY"
