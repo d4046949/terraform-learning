@@ -1,143 +1,144 @@
 
-name: Authorised Terraform PR Plan
+# name: Authorised Terraform PR Plan
 
-"on":
-  workflow_run:
-    workflows:
-      - Terraform PR Validation
-    types:
-      - completed
+# on:
+#   workflow_run:
+#     workflows:
+#       - Terraform PR Validation
+#     types:
+#       - completed
 
-permissions: {}
+# permissions: {}
 
-jobs:
 
-  # ==========================================
-  # STAGE 1 - VERIFY VALIDATION RUN AND PR
-  # No Azure access and no PR code execution
-  # ==========================================
+# jobs:
 
-  preflight:
-    name: Verify PR and validation
-    if: >
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'pull_request'
+#   # ==========================================
+#   # STAGE 1 - VERIFY VALIDATION RUN AND PR
+#   # No Azure access and no PR code execution
+#   # ==========================================
 
-    runs-on: ubuntu-latest
+#   preflight:
+#     name: Verify PR and validation
+#     if: >
+#       github.event.workflow_run.conclusion == 'success' &&
+#       github.event.workflow_run.event == 'pull_request'
 
-    permissions:
-      pull-requests: read
-      actions: read
+#     runs-on: ubuntu-latest
 
-    outputs:
-      pr_number: ${{ steps.verify.outputs.pr_number }}
-      head_sha: ${{ steps.verify.outputs.head_sha }}
-      base_sha: ${{ steps.verify.outputs.base_sha }}
+#     permissions:
+#       pull-requests: read
+#       actions: read
 
-    steps:
-      - name: Verify trusted validation workflow
-        id: verify
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const run = context.payload.workflow_run;
+#     outputs:
+#       pr_number: ${{ steps.verify.outputs.pr_number }}
+#       head_sha: ${{ steps.verify.outputs.head_sha }}
+#       base_sha: ${{ steps.verify.outputs.base_sha }}
 
-            // Confirm the expected workflow file.
-            if (
-              run.path !==
-              ".github/workflows/terraform-pr-validation.yml"
-            ) {
-              core.setFailed("Unexpected workflow path");
-              return;
-            }
+#     steps:
+#       - name: Verify trusted validation workflow
+#         id: verify
+#         uses: actions/github-script@v7
+#         with:
+#           script: |
+#             const run = context.payload.workflow_run;
 
-            // Confirm the workflow ID belongs to that file.
-            const workflow = await github.rest.actions.getWorkflow({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              workflow_id: "terraform-pr-validation.yml"
-            });
+#             // Confirm the expected workflow file.
+#             if (
+#               run.path !==
+#               ".github/workflows/terraform-pr-validation.yml"
+#             ) {
+#               core.setFailed("Unexpected workflow path");
+#               return;
+#             }
 
-            if (workflow.id !== run.workflow_id) {
-              core.setFailed("Unexpected workflow ID");
-              return;
-            }
+#             // Confirm the workflow ID belongs to that file.
+#             const workflow = await github.rest.actions.getWorkflow({
+#               owner: context.repo.owner,
+#               repo: context.repo.repo,
+#               workflow_id: "terraform-pr-validation.yml"
+#             });
 
-            // Find the currently open PR with this exact head SHA.
-            const prs = await github.paginate(
-              github.rest.pulls.list,
-              {
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                state: "open",
-                base: "main",
-                per_page: 100
-              }
-            );
+#             if (workflow.id !== run.workflow_id) {
+#               core.setFailed("Unexpected workflow ID");
+#               return;
+#             }
 
-            const matches = prs.filter(
-              pr => pr.head.sha === run.head_sha
-            );
+#             // Find the currently open PR with this exact head SHA.
+#             const prs = await github.paginate(
+#               github.rest.pulls.list,
+#               {
+#                 owner: context.repo.owner,
+#                 repo: context.repo.repo,
+#                 state: "open",
+#                 base: "main",
+#                 per_page: 100
+#               }
+#             );
 
-            if (matches.length !== 1) {
-              core.setFailed(
-                "No unique open PR matches this validation run"
-              );
-              return;
-            }
+#             const matches = prs.filter(
+#               pr => pr.head.sha === run.head_sha
+#             );
 
-            const pr = matches[0];
+#             if (matches.length !== 1) {
+#               core.setFailed(
+#                 "No unique open PR matches this validation run"
+#               );
+#               return;
+#             }
 
-            // Never authorise PRs that modify workflow definitions.
-            const files = await github.paginate(
-              github.rest.pulls.listFiles,
-              {
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                pull_number: pr.number,
-                per_page: 100
-              }
-            );
+#             const pr = matches[0];
 
-            if (files.some(f =>
-              f.filename.startsWith(".github/workflows/")
-            )) {
-              core.setFailed(
-                "Workflow changes require separate trusted review"
-              );
-              return;
-            }
+#             // Never authorise PRs that modify workflow definitions.
+#             const files = await github.paginate(
+#               github.rest.pulls.listFiles,
+#               {
+#                 owner: context.repo.owner,
+#                 repo: context.repo.repo,
+#                 pull_number: pr.number,
+#                 per_page: 100
+#               }
+#             );
 
-            core.setOutput("pr_number", pr.number);
-            core.setOutput("head_sha", pr.head.sha);
-            core.setOutput("base_sha", pr.base.sha);
+#             if (files.some(f =>
+#               f.filename.startsWith(".github/workflows/")
+#             )) {
+#               core.setFailed(
+#                 "Workflow changes require separate trusted review"
+#               );
+#               return;
+#             }
 
-            await core.summary
-              .addHeading("Terraform Plan Authorisation")
-              .addLink(
-                `PR #${pr.number}: ${pr.title}`,
-                pr.html_url
-              )
-              .addRaw("\n\nReview this PR before authorising its Azure plan.")
-              .write();
+#             core.setOutput("pr_number", pr.number);
+#             core.setOutput("head_sha", pr.head.sha);
+#             core.setOutput("base_sha", pr.base.sha);
 
-  # ==========================================
-  # STAGE 2 - WAIT FOR AUTHORISATION
-  # ==========================================
+#             await core.summary
+#               .addHeading("Terraform Plan Authorisation")
+#               .addLink(
+#                 `PR #${pr.number}: ${pr.title}`,
+#                 pr.html_url
+#               )
+#               .addRaw("\n\nReview this PR before authorising its Azure plan.")
+#               .write();
 
-  terraform-plan:
-    name: Authorised Terraform Plan
-    needs: preflight
+#   # ==========================================
+#   # STAGE 2 - WAIT FOR AUTHORISATION
+#   # ==========================================
 
-    runs-on: ubuntu-latest
+#   terraform-plan:
+#     name: Authorised Terraform Plan
+#     needs: preflight
 
-    environment: terraform-plan
+#     runs-on: ubuntu-latest
 
-    permissions:
-      contents: read
-      pull-requests: read
-      id-token: write
+#     environment: terraform-plan
 
-    steps:
-      - name: Continue after environment approval
-        run: echo "Terraform plan authorised."
+#     permissions:
+#       contents: read
+#       pull-requests: read
+#       id-token: write
+
+#     steps:
+#       - name: Continue after environment approval
+#         run: echo "Terraform plan authorised."
