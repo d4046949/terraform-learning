@@ -1,147 +1,144 @@
 
-# name: Terraform PR Validation
+name: Terraform PR Validation
 
-# on:
-#   pull_request:
-#     branches:
-#       - main
+on:
+  pull_request:
+    branches:
+      - main
 
-# permissions:
-#   contents: read
-
-# jobs:
+jobs:
 
 
-#   # ==========================================
-#   # STAGE 1 - TERRAFORM BUILD & VALIDATION
-#   # ==========================================
-#   terraform-validation:
-#     permissions:
-#       contents: read
+  # ==========================================
+  # STAGE 1 - TERRAFORM BUILD & VALIDATION
+  # ==========================================
+  terraform-validation:
+    permissions:
+      contents: read
 
-#     name: Terraform Validate - ${{ matrix.name }}
-#     runs-on: ubuntu-latest
+    name: Terraform Validate - ${{ matrix.name }}
+    runs-on: ubuntu-latest
 
-#     strategy:
-#       fail-fast: false
-#       matrix:
-#         include:
-#           - name: core
-#             directory: infrastructure/core
-#           - name: dotnet-app
-#             directory: infrastructure/dotnet-app
-#           - name: profile
-#             directory: infrastructure/profile
-#           - name: public-api
-#             directory: infrastructure/public-api
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: core
+            directory: infrastructure/core
+          - name: dotnet-app
+            directory: infrastructure/dotnet-app
+          - name: profile
+            directory: infrastructure/profile
+          - name: public-api
+            directory: infrastructure/public-api
 
-#     steps:
-#       - name: Checkout
-#         uses: actions/checkout@v4
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
-#       - name: Setup Terraform
-#         uses: hashicorp/setup-terraform@v4
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4
 
-#       - name: Terraform Format
-#         run: terraform fmt -check -recursive
-#         working-directory: ${{ matrix.directory }}
+      - name: Terraform Format
+        run: terraform fmt -check -recursive
+        working-directory: ${{ matrix.directory }}
 
-#       - name: Terraform Init
-#         run: terraform init -backend=false -input=false
-#         working-directory: ${{ matrix.directory }}
+      - name: Terraform Init
+        run: terraform init -backend=false -input=false
+        working-directory: ${{ matrix.directory }}
 
-#       - name: Terraform Validate
-#         run: terraform validate -no-color
-#         working-directory: ${{ matrix.directory }}
-
-
-#   # ==========================================
-#   # STAGE 2 - TRIVY SECURITY SCANNING
-#   # Runs only when Terraform validation passes
-#   # ==========================================
-#   trivy-security:
-#     name: Trivy Security - ${{ matrix.name }}
-#     needs: terraform-validation
-#     runs-on: ubuntu-latest
-
-#     strategy:
-#       fail-fast: false
-#       matrix:
-#         include:
-#           - name: core
-#             directory: infrastructure/core
-#           - name: dotnet-app
-#             directory: infrastructure/dotnet-app
-#           - name: profile
-#             directory: infrastructure/profile
-#           - name: public-api
-#             directory: infrastructure/public-api
-
-#     steps:
-#       - name: Checkout
-#         uses: actions/checkout@v4
+      - name: Terraform Validate
+        run: terraform validate -no-color
+        working-directory: ${{ matrix.directory }}
 
 
-#       - name: Trivy Security Scan
-#         id: trivy
-#         continue-on-error: true
-#         uses: aquasecurity/trivy-action@v0.36.0
-#         with:
-#           scan-type: config
-#           scan-ref: ${{ matrix.directory }}
-#           scanners: misconfig,secret
-#           severity: HIGH,CRITICAL
-#           format: sarif
-#           output: trivy-results.sarif
-#           exit-code: '1'
+  # ==========================================
+  # STAGE 2 - TRIVY SECURITY SCANNING
+  # Runs only when Terraform validation passes
+  # ==========================================
+  trivy-security:
+    name: Trivy Security - ${{ matrix.name }}
+    needs: terraform-validation
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: core
+            directory: infrastructure/core
+          - name: dotnet-app
+            directory: infrastructure/dotnet-app
+          - name: profile
+            directory: infrastructure/profile
+          - name: public-api
+            directory: infrastructure/public-api
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
 
-#       - name: Upload Trivy Report
-#         if: always()
-#         uses: actions/upload-artifact@v4
-#         with:
-#           name: trivy-${{ matrix.name }}
-#           path: trivy-results.sarif
-#           if-no-files-found: ignore
-#           retention-days: 30
+      - name: Trivy Security Scan
+        id: trivy
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: config
+          scan-ref: ${{ matrix.directory }}
+          scanners: misconfig,secret
+          severity: HIGH,CRITICAL
+          format: sarif
+          output: trivy-results.sarif
+          exit-code: '1'
 
 
-#   # ==========================================
-#   # STAGE 3 - CHECKOV AZURE SECURITY SCANNING
-#   # Runs only when Terraform validation passes
-#   # ==========================================
-#   # checkov-security:
-#   #   name: Checkov Security - ${{ matrix.name }}
-#   #   needs: terraform-validation
-#   #   runs-on: ubuntu-latest
+      - name: Upload Trivy Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-${{ matrix.name }}
+          path: trivy-results.sarif
+          if-no-files-found: ignore
+          retention-days: 30
 
-#   #   strategy:
-#   #     fail-fast: false
-#   #     matrix:
-#   #       include:
-#   #         - name: core
-#   #           directory: infrastructure/core
-#   #         - name: dotnet-app
-#   #           directory: infrastructure/dotnet-app
-#   #         - name: profile
-#   #           directory: infrastructure/profile
-#   #         - name: public-api
-#   #           directory: infrastructure/public-api
 
-#   #   steps:
-#   #     - name: Checkout
-#   #       uses: actions/checkout@v4
+  # ==========================================
+  # STAGE 3 - CHECKOV AZURE SECURITY SCANNING
+  # Runs only when Terraform validation passes
+  # ==========================================
+  # checkov-security:
+  #   name: Checkov Security - ${{ matrix.name }}
+  #   needs: terraform-validation
+  #   runs-on: ubuntu-latest
 
-#   #     - name: Setup Python
-#   #       uses: actions/setup-python@v5
-#   #       with:
-#   #         python-version: '3.12'
+  #   strategy:
+  #     fail-fast: false
+  #     matrix:
+  #       include:
+  #         - name: core
+  #           directory: infrastructure/core
+  #         - name: dotnet-app
+  #           directory: infrastructure/dotnet-app
+  #         - name: profile
+  #           directory: infrastructure/profile
+  #         - name: public-api
+  #           directory: infrastructure/public-api
 
-#   #     - name: Install Checkov
-#   #       run: |
-#   #         python -m venv .venv
-#   #         .venv/bin/python -m pip install --upgrade pip
-#   #         .venv/bin/pip install checkov
+  #   steps:
+  #     - name: Checkout
+  #       uses: actions/checkout@v4
+
+  #     - name: Setup Python
+  #       uses: actions/setup-python@v5
+  #       with:
+  #         python-version: '3.12'
+
+  #     - name: Install Checkov
+  #       run: |
+  #         python -m venv .venv
+  #         .venv/bin/python -m pip install --upgrade pip
+  #         .venv/bin/pip install checkov
 
       
 
