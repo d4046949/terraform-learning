@@ -1,0 +1,24 @@
+name: Authorised Terraform PR Plan
+
+on:
+  workflow_run:
+    workflows:
+      - Terraform PR Validation
+    types:
+      - completed
+    branches:
+      - main
+
+jobs:
+  terraform-plan:
+    if: >
+      github.event.workflow_run.conclusion == 'success'
+
+    runs-on: ubuntu-latest
+
+    environment: terraform-plan
+
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
