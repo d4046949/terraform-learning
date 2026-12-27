@@ -1,0 +1,12 @@
+# Default repository ownership
+* d4046949
+
+# Terraform infrastructure
+*.tf d4046949
+**/*.tf d4046949
+
+# GitHub Actions
+/.github/workflows/ d4046949
+
+# Security configuration
+/.github/CODEOWNERS d4046949
