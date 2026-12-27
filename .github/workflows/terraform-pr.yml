@@ -16,7 +16,6 @@ jobs:
   # STAGE 1 - TERRAFORM BUILD & VALIDATION
   # ==========================================
   terraform-validation:
-    environment: test
     permissions:
       contents: read
 
