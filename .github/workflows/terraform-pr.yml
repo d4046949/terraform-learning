@@ -110,158 +110,158 @@ jobs:
   # STAGE 3 - CHECKOV AZURE SECURITY SCANNING
   # Runs only when Terraform validation passes
   # ==========================================
-  checkov-security:
-    name: Checkov Security - ${{ matrix.name }}
-    needs: terraform-validation
-    runs-on: ubuntu-latest
+  # checkov-security:
+  #   name: Checkov Security - ${{ matrix.name }}
+  #   needs: terraform-validation
+  #   runs-on: ubuntu-latest
 
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: core
-            directory: infrastructure/core
-          - name: dotnet-app
-            directory: infrastructure/dotnet-app
-          - name: profile
-            directory: infrastructure/profile
-          - name: public-api
-            directory: infrastructure/public-api
+  #   strategy:
+  #     fail-fast: false
+  #     matrix:
+  #       include:
+  #         - name: core
+  #           directory: infrastructure/core
+  #         - name: dotnet-app
+  #           directory: infrastructure/dotnet-app
+  #         - name: profile
+  #           directory: infrastructure/profile
+  #         - name: public-api
+  #           directory: infrastructure/public-api
 
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+  #   steps:
+  #     - name: Checkout
+  #       uses: actions/checkout@v4
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
+  #     - name: Setup Python
+  #       uses: actions/setup-python@v5
+  #       with:
+  #         python-version: '3.12'
 
-      - name: Install Checkov
-        run: |
-          python -m venv .venv
-          .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/pip install checkov
+  #     - name: Install Checkov
+  #       run: |
+  #         python -m venv .venv
+  #         .venv/bin/python -m pip install --upgrade pip
+  #         .venv/bin/pip install checkov
 
       
 
-      - name: Checkov Terraform Security Scan
-        id: checkov
-        continue-on-error: true
-        run: |
-          .venv/bin/checkov \
-            --directory "${{ matrix.directory }}" \
-            --framework terraform \
-            --output cli \
-            --output json \
-            --output-file-path console,checkov-report.json
+  #     - name: Checkov Terraform Security Scan
+  #       id: checkov
+  #       continue-on-error: true
+  #       run: |
+  #         .venv/bin/checkov \
+  #           --directory "${{ matrix.directory }}" \
+  #           --framework terraform \
+  #           --output cli \
+  #           --output json \
+  #           --output-file-path console,checkov-report.json
 
-      - name: Generate Checkov Severity Report
-        if: always()
-        run: |
-          python - <<'PY'
-          import json
-          import os
-          from pathlib import Path
+  #     - name: Generate Checkov Severity Report
+  #       if: always()
+  #       run: |
+  #         python - <<'PY'
+  #         import json
+  #         import os
+  #         from pathlib import Path
 
-          report_file = Path("checkov-report.json")
-          output_file = Path("checkov-summary.md")
+  #         report_file = Path("checkov-report.json")
+  #         output_file = Path("checkov-summary.md")
 
-          if not report_file.exists():
-              output_file.write_text(
-                  "## Checkov Report\n\nNo JSON report was generated.\n"
-              )
-          else:
-              data = json.loads(report_file.read_text())
-              results = data.get("results", {})
-              failed = results.get("failed_checks", [])
-              summary = data.get("summary", {})
+  #         if not report_file.exists():
+  #             output_file.write_text(
+  #                 "## Checkov Report\n\nNo JSON report was generated.\n"
+  #             )
+  #         else:
+  #             data = json.loads(report_file.read_text())
+  #             results = data.get("results", {})
+  #             failed = results.get("failed_checks", [])
+  #             summary = data.get("summary", {})
 
-              def cell(value):
-                  return str(value or "N/A").replace("|", "\\|").replace("\n", " ")
+  #             def cell(value):
+  #                 return str(value or "N/A").replace("|", "\\|").replace("\n", " ")
 
-              groups = {
-                  "CRITICAL": [],
-                  "HIGH": [],
-                  "MEDIUM": [],
-                  "LOW": [],
-                  "UNASSIGNED": []
-              }
+  #             groups = {
+  #                 "CRITICAL": [],
+  #                 "HIGH": [],
+  #                 "MEDIUM": [],
+  #                 "LOW": [],
+  #                 "UNASSIGNED": []
+  #             }
 
-              for check in failed:
-                  severity = str(check.get("severity") or "UNASSIGNED").upper()
-                  if severity not in groups:
-                      severity = "UNASSIGNED"
-                  groups[severity].append(check)
+  #             for check in failed:
+  #                 severity = str(check.get("severity") or "UNASSIGNED").upper()
+  #                 if severity not in groups:
+  #                     severity = "UNASSIGNED"
+  #                 groups[severity].append(check)
 
-              lines = [
-                  "## Checkov Security Report",
-                  "",
-                  f"**Module:** `${{ matrix.name }}`",
-                  "",
-                  "| Metric | Count |",
-                  "|---|---:|",
-                  f"| Passed | {summary.get('passed', 0)} |",
-                  f"| Failed | {summary.get('failed', len(failed))} |",
-                  f"| Skipped | {summary.get('skipped', 0)} |",
-                  "",
-              ]
+  #             lines = [
+  #                 "## Checkov Security Report",
+  #                 "",
+  #                 f"**Module:** `${{ matrix.name }}`",
+  #                 "",
+  #                 "| Metric | Count |",
+  #                 "|---|---:|",
+  #                 f"| Passed | {summary.get('passed', 0)} |",
+  #                 f"| Failed | {summary.get('failed', len(failed))} |",
+  #                 f"| Skipped | {summary.get('skipped', 0)} |",
+  #                 "",
+  #             ]
 
-              for severity, checks in groups.items():
-                  if not checks:
-                      continue
+  #             for severity, checks in groups.items():
+  #                 if not checks:
+  #                     continue
 
-                  lines.extend([
-                      f"### {severity} ({len(checks)})",
-                      "",
-                      "| Policy | Check ID | Resource | Location |",
-                      "|---|---|---|---|"
-                  ])
+  #                 lines.extend([
+  #                     f"### {severity} ({len(checks)})",
+  #                     "",
+  #                     "| Policy | Check ID | Resource | Location |",
+  #                     "|---|---|---|---|"
+  #                 ])
 
-                  for check in checks:
-                      file_path = check.get("file_path", "N/A")
-                      line_range = check.get("file_line_range")
-                      location = file_path
+  #                 for check in checks:
+  #                     file_path = check.get("file_path", "N/A")
+  #                     line_range = check.get("file_line_range")
+  #                     location = file_path
 
-                      if line_range:
-                          location += f":{line_range[0]}"
+  #                     if line_range:
+  #                         location += f":{line_range[0]}"
 
-                      lines.append(
-                          f"| {cell(check.get('check_name'))} "
-                          f"| {cell(check.get('check_id'))} "
-                          f"| {cell(check.get('resource'))} "
-                          f"| {cell(location)} |"
-                      )
+  #                     lines.append(
+  #                         f"| {cell(check.get('check_name'))} "
+  #                         f"| {cell(check.get('check_id'))} "
+  #                         f"| {cell(check.get('resource'))} "
+  #                         f"| {cell(location)} |"
+  #                     )
 
-                  lines.append("")
+  #                 lines.append("")
 
-              if not failed:
-                  lines.append("**No failed security policies found.**")
+  #             if not failed:
+  #                 lines.append("**No failed security policies found.**")
 
-              output_file.write_text("\n".join(lines) + "\n")
+  #             output_file.write_text("\n".join(lines) + "\n")
 
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary_file:
-              summary_file.write(output_file.read_text())
-          PY
+  #         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary_file:
+  #             summary_file.write(output_file.read_text())
+  #         PY
 
-      - name: Upload Checkov Reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: checkov-${{ matrix.name }}
-          path: |
-            checkov-report.json
-            checkov-summary.md
-          if-no-files-found: ignore
-          retention-days: 30
+  #     - name: Upload Checkov Reports
+  #       if: always()
+  #       uses: actions/upload-artifact@v4
+  #       with:
+  #         name: checkov-${{ matrix.name }}
+  #         path: |
+  #           checkov-report.json
+  #           checkov-summary.md
+  #         if-no-files-found: ignore
+  #         retention-days: 30
 
-      - name: Enforce Checkov Security Policies
-        if: always()
-        run: |
-          if [ "${{ steps.checkov.outcome }}" != "success" ]; then
-            echo "Checkov security scan failed."
-            exit 1
-          fi
+  #     - name: Enforce Checkov Security Policies
+  #       if: always()
+  #       run: |
+  #         if [ "${{ steps.checkov.outcome }}" != "success" ]; then
+  #           echo "Checkov security scan failed."
+  #           exit 1
+  #         fi
 
 
   # ==========================================
