@@ -1,7 +1,7 @@
 
 name: Authorised Terraform PR Plan
 
-on:
+"on":
   workflow_run:
     workflows:
       - Terraform PR Validation
