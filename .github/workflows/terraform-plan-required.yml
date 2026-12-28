@@ -2,7 +2,7 @@
 name: Terraform Plan Required
 
 on:
-  pull_request::
+  pull_request:
     branches:
       - main
     types:
