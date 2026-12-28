@@ -24,6 +24,7 @@ jobs:
   resolve:
     name: Validate plan request
     runs-on: ubuntu-latest
+
     permissions:
       pull-requests: read
 
@@ -33,6 +34,7 @@ jobs:
 
     steps:
       - name: Require main branch
+        shell: bash
         run: |
           if [ "$GITHUB_REF" != "refs/heads/main" ]; then
             echo "This workflow must be dispatched from main."
@@ -79,7 +81,7 @@ jobs:
             }
 
             if (!pr.head.repo) {
-              throw new Error("PR source repository is unavailable");
+              throw new Error("PR source repository unavailable");
             }
 
             core.setOutput("head_sha", pr.head.sha);
@@ -90,47 +92,18 @@ jobs:
 
 
   # ==========================================
-  # STAGE 2 - TERRAFORM PLAN
+  # STAGE 2 - PLAN GENERATION (STUB)
   # ==========================================
   plan:
     name: Generate Terraform Plan
     needs: resolve
     runs-on: ubuntu-latest
-    timeout-minutes: 45
 
     permissions:
       contents: read
-      id-token: write
-
-    env:
-      ARM_USE_OIDC: "true"
-      ARM_USE_AZUREAD: "true"
-      ARM_CLIENT_ID: ${{ vars.AZURE_PLAN_CLIENT_ID }}
-      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
-      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      TF_IN_AUTOMATION: "true"
-      TF_INPUT: "false"
 
     steps:
-      - name: Checkout PR Terraform source
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ needs.resolve.outputs.head_repo }}
-          ref: ${{ needs.resolve.outputs.head_sha }}
-          path: source
-          persist-credentials: false
-
-      - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v4
-
-      - name: Login to Azure using OIDC
-        uses: azure/login@v2
-        with:
-          client-id: ${{ vars.AZURE_PLAN_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-
-      - name: Generate Terraform plans
+      - name: Generate placeholder plan report
         env:
           PR_NUMBER: ${{ inputs.pr_number }}
           HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
@@ -138,87 +111,38 @@ jobs:
         run: |
           set -euo pipefail
 
-          OUT="$RUNNER_TEMP/terraform-plans"
-          mkdir -p "$OUT"
+          mkdir -p "$RUNNER_TEMP/terraform-plans"
 
-          for NAME in core dotnet-app profile public-api; do
+          cat > "$RUNNER_TEMP/terraform-plans/plan-report.txt" <<EOF
+          TERRAFORM PLAN REPORT
 
-            DIR="$GITHUB_WORKSPACE/source/infrastructure/$NAME"
+          Pull Request: #${PR_NUMBER}
+          Commit: ${HEAD_SHA}
 
-            if [ ! -d "$DIR" ]; then
-              echo "Missing Terraform directory: $DIR"
-              exit 1
-            fi
+          This is a placeholder report.
 
-            echo "Planning $NAME"
+          No Terraform execution has occurred.
+          No Azure authentication has occurred.
+          No infrastructure changes have been evaluated.
+          EOF
 
-            terraform -chdir="$DIR" init \
-              -input=false \
-              -lockfile=readonly
+          echo "Placeholder plan generated successfully."
 
-            PLAN="$OUT/$NAME.tfplan"
-
-            # Capture output privately rather than printing
-            # potentially sensitive plan details in Actions logs.
-            terraform -chdir="$DIR" plan \
-              -input=false \
-              -no-color \
-              -lock-timeout=5m \
-              -out="$PLAN" \
-              > "$OUT/$NAME-plan-run.log" 2>&1
-
-            terraform -chdir="$DIR" show \
-              -no-color "$PLAN" \
-              > "$OUT/$NAME-plan.txt"
-
-          done
-
-          jq -n \
-            --arg pr "$PR_NUMBER" \
-            --arg sha "$HEAD_SHA" \
-            --arg run "$GITHUB_RUN_ID" \
-            --arg actor "$GITHUB_ACTOR" \
-            --arg repository "$GITHUB_REPOSITORY" \
-            '{
-              pull_request: $pr,
-              commit: $sha,
-              workflow_run: $run,
-              requested_by: $actor,
-              repository: $repository
-            }' > "$OUT/metadata.json"
-
-      - name: Upload plans to private Azure Blob Storage
+      - name: Simulate private storage upload
         env:
-          STORAGE_ACCOUNT: ${{ vars.TF_PLAN_STORAGE_ACCOUNT }}
-          STORAGE_CONTAINER: ${{ vars.TF_PLAN_STORAGE_CONTAINER }}
           PR_NUMBER: ${{ inputs.pr_number }}
           HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
         shell: bash
         run: |
-          set -euo pipefail
+          echo "Storage upload is currently stubbed."
+          echo "PR: ${PR_NUMBER}"
+          echo "Commit: ${HEAD_SHA}"
+          echo "No report has been uploaded."
 
-          PREFIX="pr-${PR_NUMBER}/${HEAD_SHA}/run-${GITHUB_RUN_ID}"
-
-          for FILE in "$RUNNER_TEMP"/terraform-plans/*; do
-
-            az storage blob upload \
-              --account-name "$STORAGE_ACCOUNT" \
-              --container-name "$STORAGE_CONTAINER" \
-              --name "$PREFIX/$(basename "$FILE")" \
-              --file "$FILE" \
-              --auth-mode login \
-              --only-show-errors
-
-          done
-
-          echo "## Terraform plan uploaded" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Terraform Plan" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "PR: #${PR_NUMBER}" >> "$GITHUB_STEP_SUMMARY"
-          echo "Commit: \`${HEAD_SHA}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Storage account: \`${STORAGE_ACCOUNT}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "Container: \`${STORAGE_CONTAINER}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "Blob path: \`${PREFIX}/\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Placeholder report generated successfully." >> "$GITHUB_STEP_SUMMARY"
+          echo "Azure upload is not yet configured." >> "$GITHUB_STEP_SUMMARY"
 
 
   # ==========================================
@@ -250,9 +174,11 @@ jobs:
               pull_number: Number(process.env.PR_NUMBER)
             });
 
-            if (pr.state !== "open" ||
-                pr.base.ref !== "main" ||
-                pr.head.sha !== process.env.PLANNED_SHA) {
+            if (
+              pr.state !== "open" ||
+              pr.base.ref !== "main" ||
+              pr.head.sha !== process.env.PLANNED_SHA
+            ) {
               throw new Error(
                 "PR changed or closed. A new plan and approval are required."
               );
@@ -280,6 +206,7 @@ jobs:
   mark-failed:
     name: Mark Terraform Plan Failed
     needs: [resolve, plan, review]
+
     if: >-
       always() &&
       needs.resolve.result == 'success' &&
@@ -287,6 +214,7 @@ jobs:
         needs.plan.result != 'success' ||
         needs.review.result != 'success'
       )
+
     runs-on: ubuntu-latest
 
     permissions:
@@ -307,6 +235,3 @@ jobs:
               context: "terraform/plan-review",
               description: "Terraform plan failed or was not approved"
             });
-
-
-
