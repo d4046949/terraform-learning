@@ -1,70 +1,309 @@
 
-# name: Authorised Terraform Plan
+name: Terraform PR Plan
 
-# on:
-#   workflow_dispatch:
-#     inputs:
-#       pr_number:
-#         description: Pull request number to plan
-#         required: true
-#         type: number
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number to plan
+        required: true
+        type: string
 
-# permissions:
-#   contents: read
-#   pull-requests: read
+permissions:
+  contents: read
 
-# jobs:
-#   terraform-plan:
-#     name: Authorised Terraform Plan
-#     runs-on: ubuntu-latest
+concurrency:
+  group: terraform-plan-pr-${{ inputs.pr_number }}
+  cancel-in-progress: false
 
-#     # Approval happens before any job steps execute.
-#     environment: terraform-plan
+jobs:
 
-#     permissions:
-#       contents: read
-#       pull-requests: read
-#       id-token: write
+  # ==========================================
+  # STAGE 1 - REQUEST VALIDATION
+  # ==========================================
+  resolve:
+    name: Validate plan request
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
 
-#     steps:
-#       - name: Validate pull request
-#         id: pr
-#         uses: actions/github-script@v7
-#         with:
-#           script: |
-#             const number = Number(context.payload.inputs.pr_number);
+    outputs:
+      head_sha: ${{ steps.resolve.outputs.head_sha }}
+      head_repo: ${{ steps.resolve.outputs.head_repo }}
 
-#             if (!Number.isInteger(number) || number < 1) {
-#               core.setFailed("Invalid PR number");
-#               return;
-#             }
+    steps:
+      - name: Require main branch
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "This workflow must be dispatched from main."
+            exit 1
+          fi
 
-#             const { data: pr } = await github.rest.pulls.get({
-#               owner: context.repo.owner,
-#               repo: context.repo.repo,
-#               pull_number: number
-#             });
+      - name: Authorise requester and resolve PR
+        id: resolve
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          PLAN_REQUESTERS: ${{ vars.PLAN_REQUESTERS }}
+        with:
+          script: |
+            const number = Number(process.env.PR_NUMBER);
 
-#             if (pr.state !== "open" || pr.base.ref !== "main") {
-#               core.setFailed(
-#                 "PR must be open and target main"
-#               );
-#               return;
-#             }
+            if (!Number.isSafeInteger(number) || number < 1) {
+              throw new Error("Invalid PR number");
+            }
 
-#             if (!pr.merge_commit_sha) {
-#               core.setFailed(
-#                 "PR merge commit is not available yet"
-#               );
-#               return;
-#             }
+            const allowed = (process.env.PLAN_REQUESTERS || "")
+              .split(",")
+              .map(x => x.trim().toLowerCase())
+              .filter(Boolean);
 
-#             core.setOutput("sha", pr.merge_commit_sha);
+            if (!allowed.includes(context.actor.toLowerCase())) {
+              throw new Error(
+                `${context.actor} is not authorised to request plans`
+              );
+            }
 
-#       - name: Checkout approved PR revision
-#         uses: actions/checkout@v4
-#         with:
-#           ref: ${{ steps.pr.outputs.sha }}
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: number
+            });
 
-#       # Azure authentication and Terraform planning
-#       # will be added after configuring Azure permissions.
+            if (pr.state !== "open") {
+              throw new Error("PR is not open");
+            }
+
+            if (pr.base.ref !== "main") {
+              throw new Error("PR must target main");
+            }
+
+            if (!pr.head.repo) {
+              throw new Error("PR source repository is unavailable");
+            }
+
+            core.setOutput("head_sha", pr.head.sha);
+            core.setOutput("head_repo", pr.head.repo.full_name);
+
+            core.info(`Planning PR #${number}`);
+            core.info(`Commit: ${pr.head.sha}`);
+
+
+  # ==========================================
+  # STAGE 2 - TERRAFORM PLAN
+  # ==========================================
+  plan:
+    name: Generate Terraform Plan
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_USE_AZUREAD: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_PLAN_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+
+    steps:
+      - name: Checkout PR Terraform source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.resolve.outputs.head_repo }}
+          ref: ${{ needs.resolve.outputs.head_sha }}
+          path: source
+          persist-credentials: false
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4
+
+      - name: Login to Azure using OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_PLAN_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Generate Terraform plans
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          OUT="$RUNNER_TEMP/terraform-plans"
+          mkdir -p "$OUT"
+
+          for NAME in core dotnet-app profile public-api; do
+
+            DIR="$GITHUB_WORKSPACE/source/infrastructure/$NAME"
+
+            if [ ! -d "$DIR" ]; then
+              echo "Missing Terraform directory: $DIR"
+              exit 1
+            fi
+
+            echo "Planning $NAME"
+
+            terraform -chdir="$DIR" init \
+              -input=false \
+              -lockfile=readonly
+
+            PLAN="$OUT/$NAME.tfplan"
+
+            # Capture output privately rather than printing
+            # potentially sensitive plan details in Actions logs.
+            terraform -chdir="$DIR" plan \
+              -input=false \
+              -no-color \
+              -lock-timeout=5m \
+              -out="$PLAN" \
+              > "$OUT/$NAME-plan-run.log" 2>&1
+
+            terraform -chdir="$DIR" show \
+              -no-color "$PLAN" \
+              > "$OUT/$NAME-plan.txt"
+
+          done
+
+          jq -n \
+            --arg pr "$PR_NUMBER" \
+            --arg sha "$HEAD_SHA" \
+            --arg run "$GITHUB_RUN_ID" \
+            --arg actor "$GITHUB_ACTOR" \
+            --arg repository "$GITHUB_REPOSITORY" \
+            '{
+              pull_request: $pr,
+              commit: $sha,
+              workflow_run: $run,
+              requested_by: $actor,
+              repository: $repository
+            }' > "$OUT/metadata.json"
+
+      - name: Upload plans to private Azure Blob Storage
+        env:
+          STORAGE_ACCOUNT: ${{ vars.TF_PLAN_STORAGE_ACCOUNT }}
+          STORAGE_CONTAINER: ${{ vars.TF_PLAN_STORAGE_CONTAINER }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PREFIX="pr-${PR_NUMBER}/${HEAD_SHA}/run-${GITHUB_RUN_ID}"
+
+          for FILE in "$RUNNER_TEMP"/terraform-plans/*; do
+
+            az storage blob upload \
+              --account-name "$STORAGE_ACCOUNT" \
+              --container-name "$STORAGE_CONTAINER" \
+              --name "$PREFIX/$(basename "$FILE")" \
+              --file "$FILE" \
+              --auth-mode login \
+              --only-show-errors
+
+          done
+
+          echo "## Terraform plan uploaded" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "PR: #${PR_NUMBER}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Commit: \`${HEAD_SHA}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Storage account: \`${STORAGE_ACCOUNT}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Container: \`${STORAGE_CONTAINER}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Blob path: \`${PREFIX}/\`" >> "$GITHUB_STEP_SUMMARY"
+
+
+  # ==========================================
+  # STAGE 3 - HUMAN APPROVAL
+  # ==========================================
+  review:
+    name: Approve Terraform Plan
+    needs: [resolve, plan]
+    runs-on: ubuntu-latest
+
+    environment:
+      name: terraform-plan-review
+
+    permissions:
+      pull-requests: read
+      statuses: write
+
+    steps:
+      - name: Verify PR has not changed
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          PLANNED_SHA: ${{ needs.resolve.outputs.head_sha }}
+        with:
+          script: |
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: Number(process.env.PR_NUMBER)
+            });
+
+            if (pr.state !== "open" ||
+                pr.base.ref !== "main" ||
+                pr.head.sha !== process.env.PLANNED_SHA) {
+              throw new Error(
+                "PR changed or closed. A new plan and approval are required."
+              );
+            }
+
+      - name: Mark Terraform plan check successful
+        uses: actions/github-script@v7
+        env:
+          PLANNED_SHA: ${{ needs.resolve.outputs.head_sha }}
+        with:
+          script: |
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: process.env.PLANNED_SHA,
+              state: "success",
+              context: "terraform/plan-review",
+              description: "Terraform plan reviewed and approved"
+            });
+
+
+  # ==========================================
+  # STAGE 4 - FAILURE HANDLING
+  # ==========================================
+  mark-failed:
+    name: Mark Terraform Plan Failed
+    needs: [resolve, plan, review]
+    if: >-
+      always() &&
+      needs.resolve.result == 'success' &&
+      (
+        needs.plan.result != 'success' ||
+        needs.review.result != 'success'
+      )
+    runs-on: ubuntu-latest
+
+    permissions:
+      statuses: write
+
+    steps:
+      - name: Mark Terraform plan check failed
+        uses: actions/github-script@v7
+        env:
+          PLANNED_SHA: ${{ needs.resolve.outputs.head_sha }}
+        with:
+          script: |
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: process.env.PLANNED_SHA,
+              state: "failure",
+              context: "terraform/plan-review",
+              description: "Terraform plan failed or was not approved"
+            });
