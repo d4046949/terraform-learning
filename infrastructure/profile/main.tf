@@ -93,3 +93,5 @@ resource "azurerm_application_insights" "dotnetapp" {
   workspace_id     = data.terraform_remote_state.core.outputs.log_analytics_workspace_id
   application_type = "web"
 }
+
+
