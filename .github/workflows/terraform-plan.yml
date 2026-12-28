@@ -235,10 +235,17 @@ jobs:
 
               core.info("Latest Terraform plan statuses:");
 
-              for (const status of matching) {
-                core.info(`${status.context}: ${status.state}`);
-              }
-
+            for (const status of matching) {
+              core.info(JSON.stringify({
+                id: status.id,
+                state: status.state,
+                context: status.context,
+                description: status.description,
+                created_at: status.created_at,
+                updated_at: status.updated_at,
+                creator: status.creator?.login
+              }, null, 2));
+            }
               if (result.data.state !== "success") {
                 throw new Error("GitHub did not return a successful status");
               }
