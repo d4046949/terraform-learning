@@ -1,7 +1,7 @@
 
 name: Terraform Plan Required
 
-on:
+"on":
   pull_request:
     branches:
       - main
@@ -36,7 +36,7 @@ jobs:
 
             const changed = files.some(file =>
               file.filename.startsWith('infrastructure/') &&
-              file.filename.endsWith('.tf')
+              /\.(tf|tfvars|tfvars\.json)$/.test(file.filename)
             );
 
             core.setOutput('changed', String(changed));
