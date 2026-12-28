@@ -184,20 +184,79 @@ jobs:
               );
             }
 
+      # - name: Mark Terraform plan check successful
+      #   uses: actions/github-script@v7
+      #   env:
+      #     PLANNED_SHA: ${{ needs.resolve.outputs.head_sha }}
+      #   with:
+      #     script: |
+      #       await github.rest.repos.createCommitStatus({
+      #         owner: context.repo.owner,
+      #         repo: context.repo.repo,
+      #         sha: process.env.PLANNED_SHA,
+      #         state: "success",
+      #         context: "terraform/plan-review",
+      #         description: "Terraform plan reviewed and approved"
+      #       });
+
+
       - name: Mark Terraform plan check successful
         uses: actions/github-script@v7
         env:
           PLANNED_SHA: ${{ needs.resolve.outputs.head_sha }}
         with:
           script: |
-            await github.rest.repos.createCommitStatus({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              sha: process.env.PLANNED_SHA,
-              state: "success",
-              context: "terraform/plan-review",
-              description: "Terraform plan reviewed and approved"
-            });
+            try {
+              core.info(`Publishing status against SHA: ${process.env.PLANNED_SHA}`);
+
+              const result = await github.rest.repos.createCommitStatus({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                sha: process.env.PLANNED_SHA,
+                state: "success",
+                context: "terraform/plan-review",
+                description: "Terraform plan reviewed and approved"
+              });
+
+              core.info(`HTTP response: ${result.status}`);
+              core.info(`Commit SHA: ${result.data.sha}`);
+              core.info(`Status context: ${result.data.context}`);
+              core.info(`Status state: ${result.data.state}`);
+
+              const statuses = await github.rest.repos.listCommitStatusesForRef({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                ref: process.env.PLANNED_SHA
+              });
+
+              const matching = statuses.data.filter(
+                s => s.context === "terraform/plan-review"
+              );
+
+              core.info("Latest Terraform plan statuses:");
+
+              for (const status of matching) {
+                core.info(`${status.context}: ${status.state}`);
+              }
+
+              if (result.data.state !== "success") {
+                throw new Error("GitHub did not return a successful status");
+              }
+
+            } catch (error) {
+              core.error(`GitHub API error: ${error.message}`);
+
+              if (error.status) {
+                core.error(`HTTP status: ${error.status}`);
+              }
+
+              if (error.response?.data) {
+                core.error(JSON.stringify(error.response.data));
+              }
+
+              throw error;
+            }
+
 
 
   # ==========================================
