@@ -10,3 +10,4 @@ data "terraform_remote_state" "core" {
     use_azuread_auth = true
   }
 }
+
