@@ -91,11 +91,12 @@ jobs:
     name: Plan all Terraform roots and upload
     needs: resolve
     runs-on: ubuntu-latest
+    environment:
+      name: terraform-plan-review
+
     permissions:
       contents: read
       id-token: write
-    environment:
-      name: terraform-plan-review
 
     env:
       ARM_USE_OIDC: "true"
@@ -145,9 +146,20 @@ jobs:
             echo "Planning ${root}"
             echo "=========================================="
 
+            # Start with a clean provider installation for this root.
+            rm -rf "$directory/.terraform"
+
             terraform -chdir="$directory" init \
               -input=false \
-              -lockfile=readonly
+              -lockfile=readonly \
+              -no-color
+
+            # Check that the AzureRM provider can actually start and expose
+            # its schema before attempting the plan.
+            echo "Checking provider installation for ${root}..."
+            terraform -chdir="$directory" providers schema -json > /dev/null
+            find "$directory/.terraform/providers" \
+              -type f -name 'terraform-provider-azurerm*' -ls
 
             terraform -chdir="$directory" plan \
               -no-color \
@@ -205,14 +217,11 @@ jobs:
               "${prefix}/${root}-plan.txt" "text/plain; charset=utf-8"
           done
 
-          upload_blob "$plan_dir/summary.md" \
-            "${prefix}/summary.md" "text/markdown; charset=utf-8"
-
           {
             echo
             echo "### Azure plan storage"
             echo
-            echo "Uploaded the four binary plans, four readable plan reports, and summary to:"
+            echo "Uploaded the four binary plans and four readable plan files to:"
             echo
             echo "\`${PLAN_STORAGE_ACCOUNT}/${PLAN_STORAGE_CONTAINER}/${prefix}/\`"
             echo
