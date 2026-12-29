@@ -40,9 +40,6 @@ override.tf.json
 .terraformrc
 terraform.rc
 
-# Lock file (usually SHOULD be committed)
-# .terraform.lock.hcl
-
 # Editor / OS files
 .DS_Store
 .idea/
