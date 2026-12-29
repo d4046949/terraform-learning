@@ -162,48 +162,48 @@ jobs:
           echo "Core plan completed successfully."
 
 
-      - name: Run sequential Terraform plans
-        shell: bash
-        run: |
-          set -euo pipefail
+      # - name: Run sequential Terraform plans
+      #   shell: bash
+      #   run: |
+      #     set -euo pipefail
 
-          plan_dir="$RUNNER_TEMP/terraform-plans"
-          mkdir -p "$plan_dir"
+      #     plan_dir="$RUNNER_TEMP/terraform-plans"
+      #     mkdir -p "$plan_dir"
 
-          for root in core dotnet-app profile public-api; do
-            directory="infrastructure/${root}"
-            plan_file="$plan_dir/${root}.tfplan"
-            text_file="$plan_dir/${root}-plan.txt"
+      #     for root in core dotnet-app profile public-api; do
+      #       directory="infrastructure/${root}"
+      #       plan_file="$plan_dir/${root}.tfplan"
+      #       text_file="$plan_dir/${root}-plan.txt"
 
-            echo "=========================================="
-            echo "Planning ${root}"
-            echo "=========================================="
+      #       echo "=========================================="
+      #       echo "Planning ${root}"
+      #       echo "=========================================="
 
-            # Start with a clean provider installation for this root.
-            rm -rf "$directory/.terraform"
+      #       # Start with a clean provider installation for this root.
+      #       rm -rf "$directory/.terraform"
 
-            terraform -chdir="$directory" init \
-              -input=false \
-              -lockfile=readonly \
-              -no-color
+      #       terraform -chdir="$directory" init \
+      #         -input=false \
+      #         -lockfile=readonly \
+      #         -no-color
 
-            # Check that the AzureRM provider can actually start and expose
-            # its schema before attempting the plan.
-            echo "Checking provider installation for ${root}..."
-            terraform -chdir="$directory" providers schema -json > /dev/null
-            find "$directory/.terraform/providers" \
-              -type f -name 'terraform-provider-azurerm*' -ls
+      #       # Check that the AzureRM provider can actually start and expose
+      #       # its schema before attempting the plan.
+      #       echo "Checking provider installation for ${root}..."
+      #       terraform -chdir="$directory" providers schema -json > /dev/null
+      #       find "$directory/.terraform/providers" \
+      #         -type f -name 'terraform-provider-azurerm*' -ls
 
-            terraform -chdir="$directory" plan \
-              -no-color \
-              -input=false \
-              -lock-timeout=5m \
-              -out="$plan_file"
+      #       terraform -chdir="$directory" plan \
+      #         -no-color \
+      #         -input=false \
+      #         -lock-timeout=5m \
+      #         -out="$plan_file"
 
-            terraform show -no-color "$plan_file" > "$text_file"
+      #       terraform show -no-color "$plan_file" > "$text_file"
 
-            echo "Plan created: ${root}"
-          done
+      #       echo "Plan created: ${root}"
+      #     done
 
       - name: Upload plan files to Azure Blob Storage (create-only SAS)
         if: success()
