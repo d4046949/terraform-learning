@@ -1,4 +1,3 @@
-
 name: Terraform PR Plan
 
 on:
@@ -17,31 +16,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-
-  # ==========================================
-  # STAGE 1 - REQUEST VALIDATION
-  # ==========================================
+  # ------------------------------------------------------------
+  # 1. Resolve and authorise the plan request.
+  # This workflow must be dispatched from the protected main branch.
+  # ------------------------------------------------------------
   resolve:
     name: Validate plan request
     runs-on: ubuntu-latest
-
     permissions:
       pull-requests: read
-
     outputs:
       head_sha: ${{ steps.resolve.outputs.head_sha }}
       head_repo: ${{ steps.resolve.outputs.head_repo }}
 
     steps:
-      - name: Require main branch
+      - name: Require protected main branch
         shell: bash
         run: |
-          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
-            echo "This workflow must be dispatched from main."
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::This workflow must be dispatched from main."
             exit 1
           fi
 
-      - name: Authorise requester and resolve PR
+      - name: Authorise requester and resolve pull request
         id: resolve
         uses: actions/github-script@v7
         env:
@@ -52,17 +50,17 @@ jobs:
             const number = Number(process.env.PR_NUMBER);
 
             if (!Number.isSafeInteger(number) || number < 1) {
-              throw new Error("Invalid PR number");
+              throw new Error("Invalid pull request number.");
             }
 
             const allowed = (process.env.PLAN_REQUESTERS || "")
               .split(",")
-              .map(x => x.trim().toLowerCase())
+              .map(value => value.trim().toLowerCase())
               .filter(Boolean);
 
             if (!allowed.includes(context.actor.toLowerCase())) {
               throw new Error(
-                `${context.actor} is not authorised to request plans`
+                `${context.actor} is not authorised to request Terraform plans.`
               );
             }
 
@@ -73,95 +71,131 @@ jobs:
             });
 
             if (pr.state !== "open") {
-              throw new Error("PR is not open");
+              throw new Error("Pull request is not open.");
             }
 
             if (pr.base.ref !== "main") {
-              throw new Error("PR must target main");
+              throw new Error("Pull request must target main.");
             }
 
             if (!pr.head.repo) {
-              throw new Error("PR source repository unavailable");
+              throw new Error("Pull request source repository is unavailable.");
             }
 
             core.setOutput("head_sha", pr.head.sha);
             core.setOutput("head_repo", pr.head.repo.full_name);
 
-            core.info(`Planning PR #${number}`);
-            core.info(`Commit: ${pr.head.sha}`);
+            core.info(`Resolved PR #${number}`);
+            core.info(`Pinned source repository: ${pr.head.repo.full_name}`);
+            core.info(`Pinned source commit: ${pr.head.sha}`);
 
-
-  # ==========================================
-  # STAGE 2 - PLAN GENERATION (STUB)
-  # ==========================================
+  # ------------------------------------------------------------
+  # 2. Generate plans.
+  #
+  # IMPORTANT: This is still a scaffold. It does not execute Terraform
+  # or authenticate to Azure yet. The four roots are deliberately
+  # listed in dependency order and will be implemented sequentially.
+  # No SAS token or other storage credential belongs in this job.
+  # ------------------------------------------------------------
   plan:
-    name: Generate Terraform Plan
+    name: Generate Terraform plans
     needs: resolve
     runs-on: ubuntu-latest
-
     permissions:
       contents: read
+    outputs:
+      planned_sha: ${{ needs.resolve.outputs.head_sha }}
 
     steps:
-      - name: Generate placeholder plan report
+      - name: Check out the exact pull request commit
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.resolve.outputs.head_repo }}
+          ref: ${{ needs.resolve.outputs.head_sha }}
+          persist-credentials: false
+          path: source
+
+      - name: Prepare plan workspace
+        shell: bash
         env:
           PR_NUMBER: ${{ inputs.pr_number }}
           HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
-        shell: bash
         run: |
           set -euo pipefail
 
           mkdir -p "$RUNNER_TEMP/terraform-plans"
 
-          cat > "$RUNNER_TEMP/terraform-plans/plan-report.txt" <<EOF
-          TERRAFORM PLAN REPORT
+          cat > "$RUNNER_TEMP/terraform-plans/README.txt" <<EOF
+          Terraform PR plan scaffold
 
-          Pull Request: #${PR_NUMBER}
+          Pull request: #${PR_NUMBER}
           Commit: ${HEAD_SHA}
 
-          This is a placeholder report.
-
-          No Terraform execution has occurred.
-          No Azure authentication has occurred.
+          Terraform execution is not implemented yet.
+          Azure Resource Manager authentication is not configured here.
+          No SAS token is available to this job.
           No infrastructure changes have been evaluated.
           EOF
 
-          echo "Placeholder plan generated successfully."
-
-      - name: Simulate private storage upload
-        env:
-          PR_NUMBER: ${{ inputs.pr_number }}
-          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+      - name: Record planned root execution order
         shell: bash
         run: |
-          echo "Storage upload is currently stubbed."
-          echo "PR: ${PR_NUMBER}"
-          echo "Commit: ${HEAD_SHA}"
-          echo "No report has been uploaded."
+          set -euo pipefail
 
-          echo "## Terraform Plan" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Placeholder report generated successfully." >> "$GITHUB_STEP_SUMMARY"
-          echo "Azure upload is not yet configured." >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "## Terraform plan"
+            echo
+            echo "The plan execution scaffold is ready for implementation."
+            echo
+            echo "The Terraform roots will be planned sequentially in this order:"
+            echo
+            echo "1. \`infrastructure/core\`"
+            echo "2. \`infrastructure/dotnet-app\`"
+            echo "3. \`infrastructure/profile\`"
+            echo "4. \`infrastructure/public-api\`"
+            echo
+            echo "> No Terraform plan has been run yet. This workflow currently performs no Azure operations."
+          } >> "$GITHUB_STEP_SUMMARY"
 
-
-  # ==========================================
-  # STAGE 3 - HUMAN APPROVAL
-  # ==========================================
-  review:
-    name: Approve Terraform Plan
+  # ------------------------------------------------------------
+  # 3. Upload plans.
+  #
+  # This is a separate job by design. When implemented, it will run
+  # on a fresh runner and receive only encrypted plan output plus a
+  # narrowly scoped SAS token. The Terraform execution job must never
+  # receive the SAS token.
+  # ------------------------------------------------------------
+  upload:
+    name: Store encrypted plans
     needs: [resolve, plan]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
+    steps:
+      - name: Storage upload scaffold
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Azure Blob upload is not implemented yet."
+          echo "No SAS token has been read or used."
+
+  # ------------------------------------------------------------
+  # 4. Human review.
+  # The GitHub Environment must have required reviewers configured.
+  # ------------------------------------------------------------
+  review:
+    name: Approve Terraform plan
+    needs: [resolve, plan, upload]
+    runs-on: ubuntu-latest
     environment:
       name: terraform-plan-review
-
     permissions:
       pull-requests: read
       statuses: write
 
     steps:
-      - name: Verify PR has not changed
+      - name: Verify pull request is still at the planned commit
         uses: actions/github-script@v7
         env:
           PR_NUMBER: ${{ inputs.pr_number }}
@@ -180,159 +214,63 @@ jobs:
               pr.head.sha !== process.env.PLANNED_SHA
             ) {
               throw new Error(
-                "PR changed or closed. A new plan and approval are required."
+                "Pull request changed or closed. A new plan and approval are required."
               );
             }
 
-      # - name: Mark Terraform plan check successful
-      #   uses: actions/github-script@v7
-      #   env:
-      #     PLANNED_SHA: ${{ needs.resolve.outputs.head_sha }}
-      #   with:
-      #     script: |
-      #       await github.rest.repos.createCommitStatus({
-      #         owner: context.repo.owner,
-      #         repo: context.repo.repo,
-      #         sha: process.env.PLANNED_SHA,
-      #         state: "success",
-      #         context: "terraform/plan-review",
-      #         description: "Terraform plan reviewed and approved"
-      #       });
+      # SAFETY GUARD: remove this step only after real Terraform plans
+      # have been generated and encrypted plans have been uploaded.
+      # This prevents the placeholder scaffold from approving a PR.
+      - name: Block approval while plan generation is a scaffold
+        shell: bash
+        run: |
+          echo "::error::Terraform execution and encrypted storage upload are not implemented. Refusing to approve this plan."
+          exit 1
 
-
-      - name: Mark Terraform plan check successful
+      - name: Publish successful plan-review status
         uses: actions/github-script@v7
         env:
           PLANNED_SHA: ${{ needs.resolve.outputs.head_sha }}
         with:
           script: |
-            try {
-              core.info(`Publishing status against SHA: ${process.env.PLANNED_SHA}`);
-
-              const result = await github.rest.repos.createCommitStatus({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                sha: process.env.PLANNED_SHA,
-                state: "success",
-                context: "terraform/plan-review",
-                description: "Terraform plan reviewed and approved"
-              });
-
-              core.info(`HTTP response: ${result.status}`);
-              core.info(`Commit SHA: ${result.data.sha}`);
-              core.info(`Status context: ${result.data.context}`);
-              core.info(`Status state: ${result.data.state}`);
-
-              const statuses = await github.rest.repos.listCommitStatusesForRef({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                ref: process.env.PLANNED_SHA
-              });
-
-              const matching = statuses.data.filter(
-                s => s.context === "terraform/plan-review"
-              );
-
-              core.info("Latest Terraform plan statuses:");
-
-            for (const status of matching) {
-              core.info(JSON.stringify({
-                id: status.id,
-                state: status.state,
-                context: status.context,
-                description: status.description,
-                created_at: status.created_at,
-                updated_at: status.updated_at,
-                creator: status.creator?.login
-              }, null, 2));
-            }
-              if (result.data.state !== "success") {
-                throw new Error("GitHub did not return a successful status");
-              }
-
-            } catch (error) {
-              core.error(`GitHub API error: ${error.message}`);
-
-              if (error.status) {
-                core.error(`HTTP status: ${error.status}`);
-              }
-
-              if (error.response?.data) {
-                core.error(JSON.stringify(error.response.data));
-              }
-
-              throw error;
-            }
-
-
-      - name: Diagnose required check on PR commit
-        uses: actions/github-script@v7
-        env:
-          PLANNED_SHA: ${{ needs.resolve.outputs.head_sha }}
-        with:
-          script: |
-            const sha = process.env.PLANNED_SHA;
-
-            core.info(`Inspecting PR commit: ${sha}`);
-
-            const checks = await github.rest.checks.listForRef({
+            const result = await github.rest.repos.createCommitStatus({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              ref: sha
+              sha: process.env.PLANNED_SHA,
+              state: "success",
+              context: "terraform/plan-review",
+              description: "Terraform plan reviewed and approved"
             });
 
-            core.info("CHECK RUNS:");
-            for (const check of checks.data.check_runs) {
-              core.info(JSON.stringify({
-                name: check.name,
-                status: check.status,
-                conclusion: check.conclusion,
-                app: check.app?.name,
-                head_sha: check.head_sha
-              }));
+            if (result.data.state !== "success") {
+              throw new Error("GitHub did not accept the successful plan status.");
             }
 
-            const combined = await github.rest.repos.getCombinedStatusForRef({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              ref: sha
-            });
+            core.info(
+              `Published ${result.data.context}=${result.data.state} for ${process.env.PLANNED_SHA}`
+            );
 
-            core.info("COMBINED COMMIT STATUS:");
-            core.info(JSON.stringify({
-              state: combined.data.state,
-              statuses: combined.data.statuses.map(s => ({
-                context: s.context,
-                state: s.state,
-                creator: s.creator?.login,
-                description: s.description
-              }))
-            }, null, 2));
-
-
-
-  # ==========================================
-  # STAGE 4 - FAILURE HANDLING
-  # ==========================================
+  # ------------------------------------------------------------
+  # 5. Publish failure if planning, upload or review fails.
+  # Only publish when the PR SHA was successfully resolved.
+  # ------------------------------------------------------------
   mark-failed:
-    name: Mark Terraform Plan Failed
-    needs: [resolve, plan, review]
-
+    name: Mark Terraform plan failed
+    needs: [resolve, plan, upload, review]
     if: >-
       always() &&
       needs.resolve.result == 'success' &&
       (
         needs.plan.result != 'success' ||
+        needs.upload.result != 'success' ||
         needs.review.result != 'success'
       )
-
     runs-on: ubuntu-latest
-
     permissions:
       statuses: write
 
     steps:
-      - name: Mark Terraform plan check failed
+      - name: Publish failed plan-review status
         uses: actions/github-script@v7
         env:
           PLANNED_SHA: ${{ needs.resolve.outputs.head_sha }}
