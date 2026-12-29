@@ -128,97 +128,37 @@ jobs:
             test -f "infrastructure/${root}/.terraform.lock.hcl"
           done
 
-      - name: Run sequential Terraform plans and create review files
-        id: plans
+      - name: Run sequential Terraform plans
         shell: bash
-        env:
-          PR_NUMBER: ${{ inputs.pr_number }}
-          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
         run: |
           set -euo pipefail
 
           plan_dir="$RUNNER_TEMP/terraform-plans"
           mkdir -p "$plan_dir"
-          report="$plan_dir/summary.md"
 
-          {
-            echo "# Terraform plan report"
-            echo
-            echo "- Pull request: #${PR_NUMBER}"
-            echo "- Commit: \`${HEAD_SHA}\`"
-            echo "- Run: \`${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}\`"
-            echo
-            echo "| Root | Additions | Changes | Deletions | Replacements | Impacted |"
-            echo "|---|---:|---:|---:|---:|---:|"
-          } > "$report"
-
-          total_add=0
-          total_change=0
-          total_delete=0
-          total_replace=0
-          total_impacted=0
-
-          # Keep this order: the three application roots read the last-applied
-          # core state through terraform_remote_state. Planning core does not
-          # apply it or update that state.
           for root in core dotnet-app profile public-api; do
             directory="infrastructure/${root}"
             plan_file="$plan_dir/${root}.tfplan"
             text_file="$plan_dir/${root}-plan.txt"
-            json_file="$RUNNER_TEMP/${root}-plan.json"
-            log_file="$RUNNER_TEMP/${root}-plan.log"
 
-            echo "Initialising ${root}..."
-            terraform -chdir="$directory" init -input=false -lockfile=readonly
+            echo "=========================================="
+            echo "Planning ${root}"
+            echo "=========================================="
 
-            echo "Planning ${root}..."
-            if ! terraform -chdir="$directory" plan \
+            terraform -chdir="$directory" init \
+              -input=false \
+              -lockfile=readonly
+
+            terraform -chdir="$directory" plan \
               -no-color \
               -input=false \
               -lock-timeout=5m \
-              -out="$plan_file" > "$log_file" 2>&1; then
-              echo "::error::Terraform plan failed for ${root}. Plan output was not printed because it may contain sensitive values."
-              exit 1
-            fi
+              -out="$plan_file"
 
-            # Human-readable plan for approvers in the private Blob container.
             terraform show -no-color "$plan_file" > "$text_file"
 
-            # JSON is used only on the runner to calculate counts. It is not
-            # uploaded or written to the GitHub job summary.
-            terraform show -json "$plan_file" > "$json_file"
-
-            counts="$(jq -r '
-              [.resource_changes[]? | select(.mode == "managed") | .change.actions] as $actions
-              | [ $actions[] | select((index("create") != null) and (index("delete") != null)) ] as $replacements
-              | [ $actions[] | select((index("create") != null) and (index("delete") == null)) ] as $adds
-              | [ $actions[] | select(index("update") != null) ] as $changes
-              | [ $actions[] | select((index("delete") != null) and (index("create") == null)) ] as $deletes
-              | [($adds|length), ($changes|length), ($deletes|length), ($replacements|length), (($adds|length)+($changes|length)+($deletes|length)+($replacements|length))]
-              | @tsv
-            ' "$json_file")"
-
-            rm -f "$json_file" "$log_file"
-            IFS=$'\t' read -r adds changes deletes replacements impacted <<< "$counts"
-
-            printf '| %s | %s | %s | %s | %s | %s |\n' \
-              "$root" "$adds" "$changes" "$deletes" "$replacements" "$impacted" >> "$report"
-
-            total_add=$((total_add + adds))
-            total_change=$((total_change + changes))
-            total_delete=$((total_delete + deletes))
-            total_replace=$((total_replace + replacements))
-            total_impacted=$((total_impacted + impacted))
+            echo "Plan created: ${root}"
           done
-
-          {
-            echo
-            echo "| **Total** | **${total_add}** | **${total_change}** | **${total_delete}** | **${total_replace}** | **${total_impacted}** |"
-            echo
-            echo "Replacement counts are separate; a replacement is counted once in Impacted, not again as an addition and deletion."
-          } >> "$report"
-
-          cat "$report" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload plan files to Azure Blob Storage (create-only SAS)
         if: success()
