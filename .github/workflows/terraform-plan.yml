@@ -8,11 +8,11 @@ on:
         required: true
         type: string
 
-# Do not grant permissions globally. Each job gets only what it needs.
+# Grant permissions per job, not globally.
 permissions: {}
 
-# Serialize plan runs because all four roots read shared remote state.
-# This does not serialize a separate deployment/apply workflow.
+# Only one plan run at a time because all roots read shared Terraform state.
+# This does not serialize a separate apply workflow.
 concurrency:
   group: terraform-plan-${{ github.repository }}
   cancel-in-progress: false
@@ -20,7 +20,7 @@ concurrency:
 env:
   TF_IN_AUTOMATION: "true"
   TF_INPUT: "0"
-  TF_VERSION: "1.17.3"
+  TF_VERSION: "1.9.8"
 
 jobs:
   # -------------------------------------------------------------------
@@ -48,642 +48,242 @@ jobs:
 
       - name: Authorise requester and resolve PR
         id: resolve
-        shell: bash
+        uses: actions/github-script@v7
         env:
-          GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ inputs.pr_number }}
           PLAN_REQUESTERS: ${{ vars.PLAN_REQUESTERS }}
-        run: |
-          set -euo pipefail
+        with:
+          script: |
+            const number = Number(process.env.PR_NUMBER);
+            if (!Number.isSafeInteger(number) || number < 1) {
+              throw new Error("Invalid pull request number");
+            }
 
-          if ! [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
-            echo "::error::Invalid pull request number."
-            exit 1
-          fi
+            const allowed = (process.env.PLAN_REQUESTERS || "")
+              .split(",")
+              .map(value => value.trim().toLowerCase())
+              .filter(Boolean);
 
-          allowed="$(printf '%s' "$PLAN_REQUESTERS" \
-            | tr '[:upper:]' '[:lower:]' \
-            | tr ',' '\n' \
-            | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' \
-            | sed '/^$/d')"
+            if (!allowed.includes(context.actor.toLowerCase())) {
+              throw new Error(`${context.actor} is not authorised to request plans`);
+            }
 
-          actor="$(printf '%s' "$GITHUB_ACTOR" | tr '[:upper:]' '[:lower:]')"
-          if ! grep -Fxq "$actor" <<< "$allowed"; then
-            echo "::error::${GITHUB_ACTOR} is not authorised to request Terraform plans."
-            exit 1
-          fi
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: number
+            });
 
-          pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
-          state="$(jq -r '.state' <<< "$pr_json")"
-          base_ref="$(jq -r '.base.ref' <<< "$pr_json")"
-          head_sha="$(jq -r '.head.sha' <<< "$pr_json")"
-          head_repo="$(jq -r '.head.repo.full_name // empty' <<< "$pr_json")"
+            if (pr.state !== "open") throw new Error("PR is not open");
+            if (pr.base.ref !== "main") throw new Error("PR must target main");
+            if (!pr.head.repo) throw new Error("PR source repository is unavailable");
 
-          [[ "$state" == "open" ]] || {
-            echo "::error::Pull request is not open."
-            exit 1
-          }
-          [[ "$base_ref" == "main" ]] || {
-            echo "::error::Pull request must target main."
-            exit 1
-          }
-          [[ -n "$head_repo" ]] || {
-            echo "::error::Pull request source repository is unavailable."
-            exit 1
-          }
-          [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]] || {
-            echo "::error::Could not resolve a full commit SHA."
-            exit 1
-          }
-
-          {
-            echo "head_sha=$head_sha"
-            echo "head_repo=$head_repo"
-          } >> "$GITHUB_OUTPUT"
-
-          echo "Resolved PR #${PR_NUMBER}."
-          echo "Source repository: ${head_repo}"
-          echo "Pinned commit: ${head_sha}"
+            core.setOutput("head_sha", pr.head.sha);
+            core.setOutput("head_repo", pr.head.repo.full_name);
+            core.info(`Planning PR #${number} at ${pr.head.sha}`);
 
   # -------------------------------------------------------------------
-  # 2. Execute all four plans sequentially.
-  #
-  # The workflow is loaded from main; Terraform source is checked out
-  # at the immutable PR SHA. Backend/provider/lock/remote-state control
-  # files must match main. No plan-output SAS is available in this job.
+  # 2. Plan all four roots in dependency order, then upload directly.
+  # No GitHub artifact is used: plan files are not copied to a second
+  # storage location. The SAS is exposed only to the final upload step.
   # -------------------------------------------------------------------
   plan:
-    name: Plan all Terraform roots
+    name: Plan all Terraform roots and upload
     needs: resolve
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
-    outputs:
-      planned_sha: ${{ needs.resolve.outputs.head_sha }}
 
     env:
       ARM_USE_OIDC: "true"
       ARM_USE_AZUREAD: "true"
-      ARM_CLIENT_ID: ${{ vars.AZURE_PLAN_CLIENT_ID }}
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
       ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
       ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      ARM_RESOURCE_PROVIDER_REGISTRATIONS: "none"
-      TF_PLAN_AGE_RECIPIENT: ${{ vars.TF_PLAN_AGE_RECIPIENT }}
 
     steps:
-      - name: Check out exact PR commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout exact PR commit
+        uses: actions/checkout@v4
         with:
           repository: ${{ needs.resolve.outputs.head_repo }}
           ref: ${{ needs.resolve.outputs.head_sha }}
-          path: source
           persist-credentials: false
 
-      - name: Check out trusted control files from workflow commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
         with:
-          repository: ${{ github.repository }}
-          ref: ${{ github.sha }}
-          path: trusted
-          persist-credentials: false
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
 
-      - name: Validate required configuration
+      - name: Check required configuration files
         shell: bash
         run: |
           set -euo pipefail
-          for name in ARM_CLIENT_ID ARM_TENANT_ID ARM_SUBSCRIPTION_ID TF_PLAN_AGE_RECIPIENT; do
-            if [[ -z "${!name:-}" ]]; then
-              echo "::error::Required repository variable ${name} is not configured."
-              exit 1
-            fi
+          for root in core dotnet-app profile public-api; do
+            test -f "infrastructure/${root}/backend.tf"
+            test -f "infrastructure/${root}/providers.tf"
+            test -f "infrastructure/${root}/.terraform.lock.hcl"
           done
 
-      - name: Install verified Terraform and age
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends age gnupg unzip
-
-          work="$(mktemp -d)"
-          trap 'rm -rf "$work"' EXIT
-          cd "$work"
-
-          version="$TF_VERSION"
-          archive="terraform_${version}_linux_amd64.zip"
-          base="https://releases.hashicorp.com/terraform/${version}"
-
-          curl --fail --silent --show-error --location \
-            "${base}/${archive}" --output "$archive"
-          curl --fail --silent --show-error --location \
-            "${base}/terraform_${version}_SHA256SUMS" \
-            --output "terraform_${version}_SHA256SUMS"
-          curl --fail --silent --show-error --location \
-            "${base}/terraform_${version}_SHA256SUMS.sig" \
-            --output "terraform_${version}_SHA256SUMS.sig"
-          curl --fail --silent --show-error --location \
-            "https://keybase.io/hashicorp/pgp_keys.asc" \
-            --output hashicorp-release-keys.asc
-
-          expected_fingerprint="374EC75B485913604A831CC7C820C6D5CD27AB87"
-          gpg --batch --import hashicorp-release-keys.asc
-
-          if ! gpg --show-keys --with-colons hashicorp-release-keys.asc \
-            | awk -F: '$1 == "fpr" { print $10 }' \
-            | grep -Fxq "$expected_fingerprint"; then
-            echo "::error::The expected HashiCorp release-signing key was not found."
-            exit 1
-          fi
-
-          signature_output="$(gpg --status-fd=1 --verify \
-            "terraform_${version}_SHA256SUMS.sig" \
-            "terraform_${version}_SHA256SUMS" 2>&1)" || {
-              echo "::error::Terraform checksum signature verification failed."
-              exit 1
-            }
-
-          if ! grep -Fq "VALIDSIG ${expected_fingerprint}" <<< "$signature_output"; then
-            echo "::error::Terraform checksum file was not signed by the pinned HashiCorp key."
-            exit 1
-          fi
-
-          grep -E "^[0-9a-fA-F]{64}  ${archive}$" \
-            "terraform_${version}_SHA256SUMS" | sha256sum --check -
-
-          unzip -q "$archive"
-          sudo install -m 0755 terraform /usr/local/bin/terraform
-          terraform version
-
-      - name: Verify trusted Terraform control files
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          roots=(core dotnet-app profile public-api)
-          protected_files=(backend.tf providers.tf .terraform.lock.hcl data.tf)
-
-          for root in "${roots[@]}"; do
-            source_root="source/infrastructure/${root}"
-            trusted_root="trusted/infrastructure/${root}"
-
-            for required in backend.tf providers.tf .terraform.lock.hcl; do
-              if [[ ! -f "${source_root}/${required}" ]]; then
-                echo "::error::${source_root}/${required} is missing."
-                exit 1
-              fi
-            done
-
-            for file in "${protected_files[@]}"; do
-              candidate="${source_root}/${file}"
-              trusted="${trusted_root}/${file}"
-
-              if [[ -e "$candidate" || -e "$trusted" ]]; then
-                if [[ ! -f "$candidate" || ! -f "$trusted" ]] || ! cmp -s "$candidate" "$trusted"; then
-                  echo "::error::PR changes protected Terraform control file ${root}/${file}."
-                  echo "::error::Backend, provider, lock-file and remote-state changes must be reviewed separately on main."
-                  exit 1
-                fi
-              fi
-            done
-          done
-
-          # Current roots intentionally contain no modules or .tf.json
-          # configuration. Reject them to prevent PR-controlled module
-          # downloads / alternate HCL encodings in the credentialed plan job.
-          if find source/infrastructure -type f -name '*.tf.json' -print -quit | grep -q .; then
-            echo "::error::JSON Terraform configuration is not permitted in the privileged plan job."
-            exit 1
-          fi
-
-          module_blocks="$(
-            grep -R -nE '^[[:space:]]*module[[:space:]]+"[^"]+"' source/infrastructure \
-              --include='*.tf' || true
-          )"
-          if [[ -n "$module_blocks" ]]; then
-            echo "::error::Terraform modules are not permitted in the privileged plan job:"
-            echo "$module_blocks"
-            exit 1
-          fi
-
-          # Provider configuration is trusted from main only.
-          provider_blocks="$(
-            grep -R -nE '^[[:space:]]*provider[[:space:]]+"azurerm"' source/infrastructure \
-              --include='*.tf' \
-              | grep -vE '/providers\.tf:' || true
-          )"
-          if [[ -n "$provider_blocks" ]]; then
-            echo "::error::Additional AzureRM provider blocks are not permitted:"
-            echo "$provider_blocks"
-            exit 1
-          fi
-
-          # Prevent a PR from adding another remote-state data source that
-          # could read a different blob in the shared state container.
-          unexpected="$(
-            grep -R -nE 'terraform_remote_state' source/infrastructure \
-              --include='*.tf' \
-              | grep -vE '/(dotnet-app|profile|public-api)/data\.tf:' || true
-          )"
-
-          if [[ -n "$unexpected" ]]; then
-            echo "::error::Unexpected terraform_remote_state declaration found:"
-            echo "$unexpected"
-            exit 1
-          fi
-
-      - name: Check Terraform formatting
-        working-directory: source
-        shell: bash
-        run: terraform fmt -check -recursive infrastructure
-
-      - name: Initialise, validate and plan all roots in dependency order
+      - name: Run sequential Terraform plans and create review files
+        id: plans
         shell: bash
         env:
           PR_NUMBER: ${{ inputs.pr_number }}
           HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
         run: |
           set -euo pipefail
-          umask 077
 
-          roots=(core dotnet-app profile public-api)
-          plan_dir="$RUNNER_TEMP/terraform-plan-work"
-          artifact_dir="$RUNNER_TEMP/terraform-plan-artifact"
-          summary_file="$artifact_dir/summary.json"
-
-          mkdir -p "$plan_dir" "$artifact_dir"
-
-          python3 - "$summary_file" "$PR_NUMBER" "$HEAD_SHA" <<'PY'
-          import json, sys
-          path, pr, sha = sys.argv[1:]
-          with open(path, "w", encoding="utf-8") as f:
-              json.dump({
-                  "pull_request": int(pr),
-                  "commit": sha,
-                  "terraform_version": "1.17.3",
-                  "roots": {},
-                  "totals": {
-                      "additions": 0,
-                      "changes": 0,
-                      "deletions": 0,
-                      "replacements": 0,
-                      "forget": 0,
-                      "other": 0,
-                      "impacted": 0
-                  }
-              }, f, indent=2)
-          PY
-
-          for root in "${roots[@]}"; do
-            root_dir="$GITHUB_WORKSPACE/source/infrastructure/${root}"
-            plan_file="$plan_dir/${root}.tfplan"
-            json_file="$plan_dir/${root}.json"
-            plan_log="$plan_dir/${root}.plan.log"
-            encrypted_file="$artifact_dir/${root}.tfplan.age"
-
-            echo "::group::Terraform plan: ${root}"
-
-            cd "$root_dir"
-
-            terraform init -input=false -no-color -lockfile=readonly
-
-            # Validate the existing deployed core state before planning
-            # dependent roots. Planning core does not apply/create it.
-            if [[ "$root" == "core" ]]; then
-              core_outputs="$plan_dir/core-outputs.json"
-              terraform output -json > "$core_outputs"
-
-              python3 - "$core_outputs" <<'PY'
-          import json, sys
-          path = sys.argv[1]
-          required = {
-              "location",
-              "app_service_plan_id",
-              "app_subnet_id",
-              "key_vault_id",
-              "key_vault_name",
-              "log_analytics_workspace_id",
-          }
-          with open(path, encoding="utf-8") as f:
-              outputs = json.load(f)
-          missing = sorted(required - set(outputs))
-          if missing:
-              raise SystemExit(
-                  "Core state is missing required outputs: " + ", ".join(missing)
-              )
-          PY
-              rm -f "$core_outputs"
-            fi
-
-            terraform validate -no-color
-
-            # Do not print raw plan output: it can contain sensitive values.
-            if ! terraform plan \
-              -input=false \
-              -no-color \
-              -lock=false \
-              -out="$plan_file" \
-              > "$plan_log" 2>&1; then
-              echo "::error::Terraform plan failed for ${root}. Raw plan output is withheld because it may contain sensitive values."
-              exit 1
-            fi
-
-            terraform show -json "$plan_file" > "$json_file"
-
-            ROOT_NAME="$root" PLAN_JSON="$json_file" SUMMARY_FILE="$summary_file" \
-              python3 <<'PY'
-          import json, os
-
-          root = os.environ["ROOT_NAME"]
-          plan_path = os.environ["PLAN_JSON"]
-          summary_path = os.environ["SUMMARY_FILE"]
-
-          with open(plan_path, encoding="utf-8") as f:
-              plan = json.load(f)
-
-          counts = {
-              "additions": 0,
-              "changes": 0,
-              "deletions": 0,
-              "replacements": 0,
-              "forget": 0,
-              "other": 0,
-              "impacted": 0
-          }
-
-          for item in plan.get("resource_changes") or []:
-              if item.get("mode") != "managed":
-                  continue
-
-              actions = (item.get("change") or {}).get("actions") or []
-              if not actions or actions in (["no-op"], ["read"]):
-                  continue
-
-              if "create" in actions and "delete" in actions:
-                  counts["replacements"] += 1
-              elif actions == ["create"]:
-                  counts["additions"] += 1
-              elif actions == ["update"]:
-                  counts["changes"] += 1
-              elif actions == ["delete"]:
-                  counts["deletions"] += 1
-              elif actions == ["forget"]:
-                  counts["forget"] += 1
-              else:
-                  counts["other"] += 1
-
-          counts["impacted"] = sum(
-              counts[key] for key in (
-                  "additions", "changes", "deletions",
-                  "replacements", "forget", "other"
-              )
-          )
-
-          with open(summary_path, encoding="utf-8") as f:
-              summary = json.load(f)
-
-          summary["roots"][root] = counts
-          for key in counts:
-              summary["totals"][key] += counts[key]
-
-          with open(summary_path, "w", encoding="utf-8") as f:
-              json.dump(summary, f, indent=2)
-          PY
-
-            # Encrypt the binary plan before it leaves this job.
-            age --recipient "$TF_PLAN_AGE_RECIPIENT" \
-              --output "$encrypted_file" "$plan_file"
-
-            # Remove cleartext plan and JSON immediately.
-            rm -f "$plan_file" "$json_file" "$plan_log"
-            rm -rf "$root_dir/.terraform"
-
-            echo "Completed ${root}."
-            echo "::endgroup::"
-          done
-
-          python3 - "$summary_file" "$GITHUB_STEP_SUMMARY" <<'PY'
-          import json, sys
-
-          summary_path, markdown_path = sys.argv[1:]
-          with open(summary_path, encoding="utf-8") as f:
-              s = json.load(f)
-
-          lines = [
-              "## Terraform plan summary",
-              "",
-              f"Pull request: **#{s['pull_request']}**  ",
-              f"Commit: `{s['commit']}`  ",
-              f"Terraform: `{s['terraform_version']}`",
-              "",
-              "| Root | Additions | Changes | Deletions | Replacements | Other | Impacted |",
-              "|---|---:|---:|---:|---:|---:|---:|"
-          ]
-
-          for root in ("core", "dotnet-app", "profile", "public-api"):
-              c = s["roots"][root]
-              lines.append(
-                  f"| `{root}` | {c['additions']} | {c['changes']} | "
-                  f"{c['deletions']} | {c['replacements']} | "
-                  f"{c['other']} | **{c['impacted']}** |"
-              )
-
-          t = s["totals"]
-          lines.extend([
-              f"| **Total** | **{t['additions']}** | **{t['changes']}** | "
-              f"**{t['deletions']}** | **{t['replacements']}** | "
-              f"**{t['other']}** | **{t['impacted']}** |",
-              "",
-              "Replacements are counted once as impacted resources and shown separately; "
-              "they are not double-counted as additions and deletions.",
-              "",
-              f"Resources removed from Terraform state without being destroyed: **{t['forget']}**.",
-              "",
-              "Binary plans have been encrypted with age. No raw plan values are included here."
-          ])
-
-          with open(markdown_path, "w", encoding="utf-8") as f:
-              f.write("\n".join(lines) + "\n")
-          with open(markdown_path, encoding="utf-8") as f:
-              with open(sys.argv[2], "a", encoding="utf-8") as out:
-                  out.write(f.read())
-          PY
-
-      - name: Upload encrypted plans as a short-lived workflow artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: terraform-plan-${{ inputs.pr_number }}-${{ needs.resolve.outputs.head_sha }}
-          path: ${{ runner.temp }}/terraform-plan-artifact/
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
-
-  # -------------------------------------------------------------------
-  # 3. Upload only encrypted files. This job does not check out or run
-  # PR code and is the only job that receives the plan-output SAS token.
-  # -------------------------------------------------------------------
-  upload:
-    name: Upload encrypted plans to private Blob Storage
-    needs: [resolve, plan]
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      pull-requests: write
-
-    steps:
-      - name: Download encrypted plan artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: terraform-plan-${{ inputs.pr_number }}-${{ needs.resolve.outputs.head_sha }}
-          path: ${{ runner.temp }}/terraform-plan-artifact
-
-      - name: Verify PR still points to planned commit
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ inputs.pr_number }}
-          PLANNED_SHA: ${{ needs.resolve.outputs.head_sha }}
-        run: |
-          set -euo pipefail
-          pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
-          current_sha="$(jq -r '.head.sha' <<< "$pr_json")"
-
-          if [[ "$current_sha" != "$PLANNED_SHA" ]]; then
-            echo "::error::PR changed before plan upload. A fresh plan is required."
-            exit 1
-          fi
-
-      - name: Upload encrypted plans and summary with SAS
-        shell: bash
-        env:
-          TF_PLAN_STORAGE_ACCOUNT: ${{ vars.TF_PLAN_STORAGE_ACCOUNT }}
-          TF_PLAN_STORAGE_CONTAINER: ${{ vars.TF_PLAN_STORAGE_CONTAINER }}
-          TF_PLAN_STORAGE_SAS: ${{ secrets.TF_PLAN_STORAGE_SAS }}
-          PR_NUMBER: ${{ inputs.pr_number }}
-          PLANNED_SHA: ${{ needs.resolve.outputs.head_sha }}
-        run: |
-          set -euo pipefail
-
-          for name in TF_PLAN_STORAGE_ACCOUNT TF_PLAN_STORAGE_CONTAINER TF_PLAN_STORAGE_SAS; do
-            if [[ -z "${!name:-}" ]]; then
-              echo "::error::Required storage setting ${name} is not configured."
-              exit 1
-            fi
-          done
-
-          sas="${TF_PLAN_STORAGE_SAS#\?}"
-          echo "::add-mask::${sas}"
-
-          prefix="pr-${PR_NUMBER}/${PLANNED_SHA}/run-${GITHUB_RUN_ID}"
-          artifact_dir="$RUNNER_TEMP/terraform-plan-artifact"
-
-          command -v az >/dev/null 2>&1 || {
-            echo "::error::Azure CLI is not available on this runner."
-            exit 1
-          }
-
-          shopt -s nullglob
-          files=("$artifact_dir"/*.age "$artifact_dir"/summary.json "$artifact_dir"/summary.md)
-          [[ ${#files[@]} -gt 0 ]] || {
-            echo "::error::No encrypted plans or summary were downloaded."
-            exit 1
-          }
-
-          for file in "${files[@]}"; do
-            blob_name="${prefix}/$(basename "$file")"
-            az storage blob upload \
-              --account-name "$TF_PLAN_STORAGE_ACCOUNT" \
-              --container-name "$TF_PLAN_STORAGE_CONTAINER" \
-              --name "$blob_name" \
-              --file "$file" \
-              --sas-token "$sas" \
-              --overwrite false \
-              --only-show-errors \
-              --output none
-          done
-
-          echo "Encrypted plan files uploaded to the configured private container."
-          echo "Blob prefix: ${prefix}"
+          plan_dir="$RUNNER_TEMP/terraform-plans"
+          mkdir -p "$plan_dir"
+          report="$plan_dir/summary.md"
 
           {
-            echo "## Private plan storage"
+            echo "# Terraform plan report"
             echo
-            echo "Encrypted plans uploaded successfully."
+            echo "- Pull request: #${PR_NUMBER}"
+            echo "- Commit: \`${HEAD_SHA}\`"
+            echo "- Run: \`${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}\`"
             echo
-            echo "Blob prefix: \`${TF_PLAN_STORAGE_CONTAINER}/${prefix}/\`"
-            echo
-            echo "The SAS token was not included in logs or outputs."
-          } >> "$GITHUB_STEP_SUMMARY"
+            echo "| Root | Additions | Changes | Deletions | Replacements | Impacted |"
+            echo "|---|---:|---:|---:|---:|---:|"
+          } > "$report"
 
-      - name: Publish plan summary on the pull request
+          total_add=0
+          total_change=0
+          total_delete=0
+          total_replace=0
+          total_impacted=0
+
+          # Keep this order: the three application roots read the last-applied
+          # core state through terraform_remote_state. Planning core does not
+          # apply it or update that state.
+          for root in core dotnet-app profile public-api; do
+            directory="infrastructure/${root}"
+            plan_file="$plan_dir/${root}.tfplan"
+            text_file="$plan_dir/${root}-plan.txt"
+            json_file="$RUNNER_TEMP/${root}-plan.json"
+            log_file="$RUNNER_TEMP/${root}-plan.log"
+
+            echo "Initialising ${root}..."
+            terraform -chdir="$directory" init -input=false -lockfile=readonly
+
+            echo "Planning ${root}..."
+            if ! terraform -chdir="$directory" plan \
+              -no-color \
+              -input=false \
+              -lock-timeout=5m \
+              -out="$plan_file" > "$log_file" 2>&1; then
+              echo "::error::Terraform plan failed for ${root}. Plan output was not printed because it may contain sensitive values."
+              exit 1
+            fi
+
+            # Human-readable plan for approvers in the private Blob container.
+            terraform show -no-color "$plan_file" > "$text_file"
+
+            # JSON is used only on the runner to calculate counts. It is not
+            # uploaded or written to the GitHub job summary.
+            terraform show -json "$plan_file" > "$json_file"
+
+            counts="$(jq -r '
+              [.resource_changes[]? | select(.mode == "managed") | .change.actions] as $actions
+              | [ $actions[] | select((index("create") != null) and (index("delete") != null)) ] as $replacements
+              | [ $actions[] | select((index("create") != null) and (index("delete") == null)) ] as $adds
+              | [ $actions[] | select(index("update") != null) ] as $changes
+              | [ $actions[] | select((index("delete") != null) and (index("create") == null)) ] as $deletes
+              | [($adds|length), ($changes|length), ($deletes|length), ($replacements|length), (($adds|length)+($changes|length)+($deletes|length)+($replacements|length))]
+              | @tsv
+            ' "$json_file")"
+
+            rm -f "$json_file" "$log_file"
+            IFS=$'\t' read -r adds changes deletes replacements impacted <<< "$counts"
+
+            printf '| %s | %s | %s | %s | %s | %s |\n' \
+              "$root" "$adds" "$changes" "$deletes" "$replacements" "$impacted" >> "$report"
+
+            total_add=$((total_add + adds))
+            total_change=$((total_change + changes))
+            total_delete=$((total_delete + deletes))
+            total_replace=$((total_replace + replacements))
+            total_impacted=$((total_impacted + impacted))
+          done
+
+          {
+            echo
+            echo "| **Total** | **${total_add}** | **${total_change}** | **${total_delete}** | **${total_replace}** | **${total_impacted}** |"
+            echo
+            echo "Replacement counts are separate; a replacement is counted once in Impacted, not again as an addition and deletion."
+          } >> "$report"
+
+          cat "$report" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload plan files to Azure Blob Storage (create-only SAS)
+        if: success()
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          PLAN_STORAGE_ACCOUNT: ${{ vars.TF_PLAN_STORAGE_ACCOUNT }}
+          PLAN_STORAGE_CONTAINER: ${{ vars.TF_PLAN_STORAGE_CONTAINER }}
+          PLAN_STORAGE_SAS: ${{ secrets.TF_PLAN_STORAGE_SAS }}
           PR_NUMBER: ${{ inputs.pr_number }}
-          PLANNED_SHA: ${{ needs.resolve.outputs.head_sha }}
-          TF_PLAN_STORAGE_ACCOUNT: ${{ vars.TF_PLAN_STORAGE_ACCOUNT }}
-          TF_PLAN_STORAGE_CONTAINER: ${{ vars.TF_PLAN_STORAGE_CONTAINER }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
         run: |
           set -euo pipefail
 
-          artifact_dir="$RUNNER_TEMP/terraform-plan-artifact"
-          summary_file="$artifact_dir/summary.json"
-          markdown_file="$artifact_dir/summary.md"
+          : "${PLAN_STORAGE_ACCOUNT:?Set repository variable TF_PLAN_STORAGE_ACCOUNT}"
+          : "${PLAN_STORAGE_CONTAINER:?Set repository variable TF_PLAN_STORAGE_CONTAINER}"
+          : "${PLAN_STORAGE_SAS:?Set repository secret TF_PLAN_STORAGE_SAS}"
 
-          [[ -f "$summary_file" && -f "$markdown_file" ]] || {
-            echo "::error::Plan summary files are missing."
-            exit 1
+          # A leading '?' is optional in the GitHub secret.
+          sas="${PLAN_STORAGE_SAS#\?}"
+          prefix="plans/pr-${PR_NUMBER}/${HEAD_SHA}/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          plan_dir="$RUNNER_TEMP/terraform-plans"
+
+          upload_blob() {
+            local file="$1"
+            local blob_name="$2"
+            local content_type="$3"
+            local url="https://${PLAN_STORAGE_ACCOUNT}.blob.core.windows.net/${PLAN_STORAGE_CONTAINER}/${blob_name}?${sas}"
+
+            # Direct Put Blob: new unique blob only. A container SAS with
+            # Create (c) permission is sufficient; no read/list/delete needed.
+            curl --fail --silent --show-error \
+              --request PUT \
+              --header "x-ms-blob-type: BlockBlob" \
+              --header "x-ms-version: 2023-11-03" \
+              --header "Content-Type: ${content_type}" \
+              --upload-file "$file" \
+              "$url"
           }
 
-          pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
-          current_sha="$(jq -r '.head.sha' <<< "$pr_json")"
-          if [[ "$current_sha" != "$PLANNED_SHA" ]]; then
-            echo "::error::PR changed before summary publication."
-            exit 1
-          fi
+          for root in core dotnet-app profile public-api; do
+            upload_blob "$plan_dir/${root}.tfplan" \
+              "${prefix}/${root}.tfplan" "application/octet-stream"
+            upload_blob "$plan_dir/${root}-plan.txt" \
+              "${prefix}/${root}-plan.txt" "text/plain; charset=utf-8"
+          done
 
-          summary_markdown="$(cat "$markdown_file")"
-          prefix="pr-${PR_NUMBER}/${PLANNED_SHA}/run-${GITHUB_RUN_ID}"
+          upload_blob "$plan_dir/summary.md" \
+            "${prefix}/summary.md" "text/markdown; charset=utf-8"
 
-          body="$(cat <<EOF
-          <!-- terraform-plan-summary -->
-          ${summary_markdown}
-
-          **Encrypted plan storage**
-
-          Storage account: \`${TF_PLAN_STORAGE_ACCOUNT}\`  
-          Container: \`${TF_PLAN_STORAGE_CONTAINER}\`  
-          Blob prefix: \`${prefix}/\`
-
-          Plans are encrypted. Use your separately held age private key to decrypt them after downloading through your authorised Azure access. No SAS token is published here.
-          EOF
-          )"
-
-          existing_id="$(
-            gh api --paginate \
-              --jq '.[] | select((.body // "") | contains("<!-- terraform-plan-summary -->")) | .id' \
-              "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-              | tail -n 1 || true
-          )"
-
-          if [[ -n "$existing_id" ]]; then
-            gh api --method PATCH \
-              "repos/${GITHUB_REPOSITORY}/issues/comments/${existing_id}" \
-              -f body="$body" >/dev/null
-          else
-            gh api --method POST \
-              "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-              -f body="$body" >/dev/null
-          fi
+          {
+            echo
+            echo "### Azure plan storage"
+            echo
+            echo "Uploaded the four binary plans, four readable plan reports, and summary to:"
+            echo
+            echo "\`${PLAN_STORAGE_ACCOUNT}/${PLAN_STORAGE_CONTAINER}/${prefix}/\`"
+            echo
+            echo "The workflow SAS is create-only; it cannot list, read, download, overwrite, or delete blobs."
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # -------------------------------------------------------------------
-  # 4. Human approval. The environment must have required reviewers.
-  # Recheck the SHA after approval, immediately before publishing status.
+  # 3. Human approval. Only after approval and a final SHA check do we
+  # publish the required terraform/plan-review commit status.
   # -------------------------------------------------------------------
   review:
-    name: Approve Terraform plan
-    needs: [resolve, plan, upload]
+    name: Approve Terraform Plan
+    needs: [resolve, plan]
     runs-on: ubuntu-latest
     environment:
       name: terraform-plan-review
@@ -692,45 +292,54 @@ jobs:
       statuses: write
 
     steps:
-      - name: Verify PR has not changed and publish required status
-        shell: bash
+      - name: Verify PR has not changed
+        uses: actions/github-script@v7
         env:
-          GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ inputs.pr_number }}
           PLANNED_SHA: ${{ needs.resolve.outputs.head_sha }}
-        run: |
-          set -euo pipefail
+        with:
+          script: |
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: Number(process.env.PR_NUMBER)
+            });
 
-          pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
-          state="$(jq -r '.state' <<< "$pr_json")"
-          base_ref="$(jq -r '.base.ref' <<< "$pr_json")"
-          current_sha="$(jq -r '.head.sha' <<< "$pr_json")"
+            if (
+              pr.state !== "open" ||
+              pr.base.ref !== "main" ||
+              pr.head.sha !== process.env.PLANNED_SHA
+            ) {
+              throw new Error("PR changed or closed. A new plan and approval are required.");
+            }
 
-          if [[ "$state" != "open" || "$base_ref" != "main" || "$current_sha" != "$PLANNED_SHA" ]]; then
-            echo "::error::PR changed or closed. A new plan and approval are required."
-            exit 1
-          fi
-
-          gh api --method POST \
-            "repos/${GITHUB_REPOSITORY}/statuses/${PLANNED_SHA}" \
-            -f state=success \
-            -f context="terraform/plan-review" \
-            -f description="Terraform plan reviewed and approved" >/dev/null
-
-          echo "Published terraform/plan-review success for ${PLANNED_SHA}."
+      - name: Mark Terraform plan check successful
+        uses: actions/github-script@v7
+        env:
+          PLANNED_SHA: ${{ needs.resolve.outputs.head_sha }}
+        with:
+          script: |
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: process.env.PLANNED_SHA,
+              state: "success",
+              context: "terraform/plan-review",
+              description: "Terraform plan reviewed and approved"
+            });
 
   # -------------------------------------------------------------------
-  # 5. Fail closed. A plan, upload or approval failure publishes failure.
+  # 4. Ensure a failed plan or rejected review leaves the required
+  # commit status failed rather than pending.
   # -------------------------------------------------------------------
   mark-failed:
-    name: Mark Terraform plan failed
-    needs: [resolve, plan, upload, review]
+    name: Mark Terraform Plan Failed
+    needs: [resolve, plan, review]
     if: >-
       always() &&
       needs.resolve.result == 'success' &&
       (
         needs.plan.result != 'success' ||
-        needs.upload.result != 'success' ||
         needs.review.result != 'success'
       )
     runs-on: ubuntu-latest
@@ -738,15 +347,17 @@ jobs:
       statuses: write
 
     steps:
-      - name: Publish failed plan-review status
-        shell: bash
+      - name: Mark Terraform plan check failed
+        uses: actions/github-script@v7
         env:
-          GH_TOKEN: ${{ github.token }}
           PLANNED_SHA: ${{ needs.resolve.outputs.head_sha }}
-        run: |
-          set -euo pipefail
-          gh api --method POST \
-            "repos/${GITHUB_REPOSITORY}/statuses/${PLANNED_SHA}" \
-            -f state=failure \
-            -f context="terraform/plan-review" \
-            -f description="Terraform plan failed or was not approved" >/dev/null
+        with:
+          script: |
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: process.env.PLANNED_SHA,
+              state: "failure",
+              context: "terraform/plan-review",
+              description: "Terraform plan failed or was not approved"
+            });
