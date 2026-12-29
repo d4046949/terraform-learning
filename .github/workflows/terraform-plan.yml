@@ -129,6 +129,39 @@ jobs:
             test -f "infrastructure/${root}/.terraform.lock.hcl"
           done
 
+      - name: Run Terraform plan - core only
+        working-directory: infrastructure/core
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          rm -rf .terraform
+
+          echo "Initialising core..."
+          terraform init \
+            -input=false \
+            -lockfile=readonly \
+            -no-color
+
+          echo "Checking AzureRM provider..."
+          terraform providers schema -json > /dev/null
+
+          echo "Running core plan..."
+          mkdir -p "$RUNNER_TEMP/terraform-plans"
+
+          terraform plan \
+            -no-color \
+            -input=false \
+            -lock-timeout=5m \
+            -out="$RUNNER_TEMP/terraform-plans/core.tfplan"
+
+          terraform show -no-color \
+            "$RUNNER_TEMP/terraform-plans/core.tfplan" \
+            > "$RUNNER_TEMP/terraform-plans/core-plan.txt"
+
+          echo "Core plan completed successfully."
+
+
       - name: Run sequential Terraform plans
         shell: bash
         run: |
