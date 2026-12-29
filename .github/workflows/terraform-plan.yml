@@ -243,7 +243,7 @@ jobs:
               "$url"
           }
 
-          for root in core dotnet-app profile public-api; do
+          for root in core; do
             upload_blob "$plan_dir/${root}.tfplan" \
               "${prefix}/${root}.tfplan" "application/octet-stream"
             upload_blob "$plan_dir/${root}-plan.txt" \
