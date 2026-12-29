@@ -94,6 +94,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    environment:
+      name: terraform-plan-review
 
     env:
       ARM_USE_OIDC: "true"
