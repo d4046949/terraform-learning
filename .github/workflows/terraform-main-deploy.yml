@@ -23,7 +23,7 @@ jobs:
     # Only deploy from main
     if: github.ref == 'refs/heads/main'
 
-    environment: dev
+    environment: terraform-plan
 
     permissions:
       contents: read
