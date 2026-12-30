@@ -1,9 +1,7 @@
 variable "location" {
-  type    = string
-  default = "italynorth"
+  type = string
 }
 
 variable "environment" {
-  type    = string
-  default = "dev"
+  type = string
 }
