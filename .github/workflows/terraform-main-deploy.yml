@@ -5,12 +5,22 @@ on:
   workflow_dispatch:
     inputs:
       target_environment:
-        description: 'Which environment would you like to deploy?'
+        description: 'Select deployment environment'
         required: true
         type: choice
         options:
           - dev
           - prod
+
+      component:
+        description: 'What would you like to deploy?'
+        required: true
+        type: choice
+        options:
+          - core
+          - profile
+          - public-api
+          - all
 
 permissions:
   contents: read
@@ -21,13 +31,12 @@ concurrency:
 
 jobs:
   deploy:
-    name: Deploy to ${{ inputs.target_environment }}
+    name: Deploy ${{ inputs.component }} to ${{ inputs.target_environment }}
     runs-on: ubuntu-latest
 
-    # Only allow deployments from main
     if: github.ref == 'refs/heads/main'
 
-    # Dynamically select GitHub Environment
+    # Map deployment selection to GitHub Environment
     environment: ${{ inputs.target_environment == 'dev' && 'terraform-plan-review' || 'terraform-prod' }}
 
     permissions:
@@ -35,7 +44,6 @@ jobs:
       id-token: write
 
     env:
-      # Azure OIDC configuration
       ARM_USE_OIDC: "true"
       ARM_USE_AZUREAD: "true"
       ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
@@ -44,10 +52,8 @@ jobs:
 
       TF_IN_AUTOMATION: "true"
 
-    defaults:
-      run:
-        shell: bash
-        working-directory: infrastructure/core
+      TARGET_ENV: ${{ inputs.target_environment }}
+      DEPLOY_COMPONENT: ${{ inputs.component }}
 
     steps:
       # 1. Checkout
@@ -60,27 +66,74 @@ jobs:
         with:
           terraform_version: 1.11.4
 
-      # 3. Initialise Terraform
-      - name: Terraform Init
+      # 3. Deploy selected Terraform components
+      - name: Terraform Deployment
         run: |
-          terraform init \
-            -backend-config="backend.${{ inputs.target_environment }}.hcl"
+          # Determine deployment order
+          case "$DEPLOY_COMPONENT" in
+            all)
+              COMPONENTS=(core profile public-api)
+              ;;
+            core|profile|public-api)
+              COMPONENTS=("$DEPLOY_COMPONENT")
+              ;;
+            *)
+              echo "Invalid component selected"
+              exit 1
+              ;;
+          esac
 
-      # 4. Validate formatting
-      - name: Terraform Format
-        run: terraform fmt -check -recursive
+          # Deploy each selected component
+          for COMPONENT in "${COMPONENTS[@]}"; do
 
-      # 5. Validate configuration
-      - name: Terraform Validate
-        run: terraform validate
+            echo "=================================="
+            echo "Deploying: $COMPONENT"
+            echo "Environment: $TARGET_ENV"
+            echo "=================================="
 
-      # 6. Generate execution plan
-      - name: Terraform Plan
-        run: |
-          terraform plan \
-            -var-file="../environments/${{ inputs.target_environment }}/core.tfvars" \
-            -out=tfplan
+            TF_DIR="infrastructure/$COMPONENT"
+            VAR_FILE="../environments/$TARGET_ENV/$COMPONENT.tfvars"
+            BACKEND_FILE="backend.$TARGET_ENV.hcl"
 
-      # 7. Apply execution plan
-      - name: Terraform Apply
-        run: terraform apply -auto-approve tfplan
+            # Check required files
+            test -d "$TF_DIR" || {
+              echo "Terraform directory not found: $TF_DIR"
+              exit 1
+            }
+
+            test -f "$TF_DIR/$BACKEND_FILE" || {
+              echo "Backend file not found: $TF_DIR/$BACKEND_FILE"
+              exit 1
+            }
+
+            test -f "infrastructure/environments/$TARGET_ENV/$COMPONENT.tfvars" || {
+              echo "Variables file not found for $COMPONENT"
+              exit 1
+            }
+
+            # Initialise
+            terraform -chdir="$TF_DIR" init \
+              -backend-config="$BACKEND_FILE"
+
+            # Format check
+            terraform -chdir="$TF_DIR" fmt -check -recursive
+
+            # Validate
+            terraform -chdir="$TF_DIR" validate
+
+            # Generate plan
+            terraform -chdir="$TF_DIR" plan \
+              -var-file="$VAR_FILE" \
+              -out=tfplan
+
+            # Apply
+            terraform -chdir="$TF_DIR" apply \
+              -auto-approve tfplan
+
+            echo "Successfully deployed $COMPONENT"
+
+          done
+
+          echo "=================================="
+          echo "Terraform deployment completed"
+          echo "=================================="
