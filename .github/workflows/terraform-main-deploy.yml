@@ -42,7 +42,7 @@ jobs:
     defaults:
       run:
         shell: bash
-        working-directory: infrastructure
+        working-directory: infrastructure/core
 
     steps:
       # 1. Checkout
@@ -57,7 +57,7 @@ jobs:
 
       # 3. Initialise Terraform
       - name: Terraform Init
-        run: terraform init -backend-config="core/backend.dev.hcl"
+        run: terraform init -backend-config="backend.dev.hcl"
 
       # 4. Validate formatting
       - name: Terraform Format
