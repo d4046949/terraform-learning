@@ -68,8 +68,9 @@ jobs:
         run: terraform validate
 
       # 6. Generate execution plan
-      #- name: Terraform Plan
-      #  run: terraform plan -out=tfplan
+      - name: Terraform Plan
+        run: terraform plan -var-file="../environments/dev/core.tfvars" -out=tfplan
+
 
       # 7. Apply execution plan
       #- name: Terraform Apply
