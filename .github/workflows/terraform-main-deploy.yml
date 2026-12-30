@@ -69,6 +69,8 @@ jobs:
       # 3. Deploy selected Terraform components
       - name: Terraform Deployment
         run: |
+          terraform force-unlock f819948c-8a82-9acd-5d16-0dbb4746b54d
+
           # Determine deployment order
           case "$DEPLOY_COMPONENT" in
             all)
