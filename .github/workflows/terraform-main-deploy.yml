@@ -1,29 +1,34 @@
 
-name: Terraform - Deploy Dev
+name: Terraform - Deploy
 
 on:
-  push:
-    branches:
-      - main
-
   workflow_dispatch:
+    inputs:
+      target_environment:
+        description: 'Which environment would you like to deploy?'
+        required: true
+        type: choice
+        options:
+          - dev
+          - prod
 
 permissions:
   contents: read
 
 concurrency:
-  group: terraform-dev
+  group: terraform-${{ inputs.target_environment }}
   cancel-in-progress: false
 
 jobs:
-  deploy-dev:
-    name: Deploy to Dev
+  deploy:
+    name: Deploy to ${{ inputs.target_environment }}
     runs-on: ubuntu-latest
 
-    # Only deploy from main
+    # Only allow deployments from main
     if: github.ref == 'refs/heads/main'
 
-    environment: terraform-plan-review
+    # Dynamically select GitHub Environment
+    environment: ${{ inputs.target_environment }}
 
     permissions:
       contents: read
@@ -57,7 +62,9 @@ jobs:
 
       # 3. Initialise Terraform
       - name: Terraform Init
-        run: terraform init -backend-config="backend.dev.hcl"
+        run: |
+          terraform init \
+            -backend-config="backend.${{ inputs.target_environment }}.hcl"
 
       # 4. Validate formatting
       - name: Terraform Format
@@ -67,38 +74,12 @@ jobs:
       - name: Terraform Validate
         run: terraform validate
 
-      - name: Locate tfvars
-        run: |
-          echo "Repository root:"
-          git rev-parse --show-toplevel
-
-          echo "Searching for core.tfvars:"
-          find "$(git rev-parse --show-toplevel)" -type f -iname "core.tfvars"
-
-          echo "Git tracked files:"
-          git ls-files | grep -i "core.tfvars" || true
-
-      # - name: Debug repository structure
-      #   run: |
-      #     echo "Current directory:"
-      #     pwd
-
-      #     echo "Infrastructure contents:"
-      #     ls -la ../
-
-      #     echo "Repository infrastructure tree:"
-      #     find .. -maxdepth 4 -type f
-          
-      # - name: Debug paths
-      #   run: |
-      #     pwd
-      #     ls -la ../environments/dev/
-      #     test -f ../environments/dev/core.tfvars && echo "tfvars found"
-
       # 6. Generate execution plan
       - name: Terraform Plan
-        run: terraform plan -var-file="../environments/dev/core.tfvars" -out=tfplan
-
+        run: |
+          terraform plan \
+            -var-file="../environments/${{ inputs.target_environment }}/core.tfvars" \
+            -out=tfplan
 
       # 7. Apply execution plan
       - name: Terraform Apply
