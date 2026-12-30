@@ -101,5 +101,5 @@ jobs:
 
 
       # 7. Apply execution plan
-      #- name: Terraform Apply
-      #  run: terraform apply -auto-approve tfplan
+      - name: Terraform Apply
+       run: terraform apply -auto-approve tfplan
