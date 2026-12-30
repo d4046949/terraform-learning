@@ -67,6 +67,17 @@ jobs:
       - name: Terraform Validate
         run: terraform validate
 
+      - name: Debug repository structure
+        run: |
+          echo "Current directory:"
+          pwd
+
+          echo "Infrastructure contents:"
+          ls -la ../
+
+          echo "Repository infrastructure tree:"
+          find .. -maxdepth 4 -type f
+          
       - name: Debug paths
         run: |
           pwd
