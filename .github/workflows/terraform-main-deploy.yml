@@ -95,12 +95,6 @@ jobs:
             VAR_FILE="../environments/$TARGET_ENV/$COMPONENT.tfvars"
             BACKEND_FILE="backend.$TARGET_ENV.hcl"
 
-            echo "=================================="
-            echo "TF_DIR: $TF_DIR"
-            echo "VAR_FILE: $VAR_FILE"
-            echo "BACKEND_FILE: $BACKEND_FILE"
-            echo "=================================="
-
             # Check required files
             test -d "$TF_DIR" || {
               echo "Terraform directory not found: $TF_DIR"
