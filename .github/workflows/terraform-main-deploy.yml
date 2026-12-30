@@ -67,6 +67,12 @@ jobs:
       - name: Terraform Validate
         run: terraform validate
 
+      - name: Debug paths
+        run: |
+          pwd
+          ls -la ../environments/dev/
+          test -f ../environments/dev/core.tfvars && echo "tfvars found"
+
       # 6. Generate execution plan
       - name: Terraform Plan
         run: terraform plan -var-file="../environments/dev/core.tfvars" -out=tfplan
