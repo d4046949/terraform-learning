@@ -67,22 +67,33 @@ jobs:
       - name: Terraform Validate
         run: terraform validate
 
-      - name: Debug repository structure
+      - name: Locate tfvars
         run: |
-          echo "Current directory:"
-          pwd
+          echo "Repository root:"
+          git rev-parse --show-toplevel
 
-          echo "Infrastructure contents:"
-          ls -la ../
+          echo "Searching for core.tfvars:"
+          find "$(git rev-parse --show-toplevel)" -type f -iname "core.tfvars"
 
-          echo "Repository infrastructure tree:"
-          find .. -maxdepth 4 -type f
+          echo "Git tracked files:"
+          git ls-files | grep -i "core.tfvars" || true
+
+      # - name: Debug repository structure
+      #   run: |
+      #     echo "Current directory:"
+      #     pwd
+
+      #     echo "Infrastructure contents:"
+      #     ls -la ../
+
+      #     echo "Repository infrastructure tree:"
+      #     find .. -maxdepth 4 -type f
           
-      - name: Debug paths
-        run: |
-          pwd
-          ls -la ../environments/dev/
-          test -f ../environments/dev/core.tfvars && echo "tfvars found"
+      # - name: Debug paths
+      #   run: |
+      #     pwd
+      #     ls -la ../environments/dev/
+      #     test -f ../environments/dev/core.tfvars && echo "tfvars found"
 
       # 6. Generate execution plan
       - name: Terraform Plan
