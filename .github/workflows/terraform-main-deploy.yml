@@ -12,32 +12,44 @@ on:
           - dev
           - prod
 
-      component:
-        description: 'What would you like to deploy?'
-        required: true
-        type: choice
-        options:
-          - core
-          - profile
-          - public-api
-          - all
+      deploy_core:
+        description: 'Deploy Core'
+        required: false
+        type: boolean
+        default: false
+
+      deploy_profile:
+        description: 'Deploy Profile'
+        required: false
+        type: boolean
+        default: false
+
+      deploy_public_api:
+        description: 'Deploy Public API'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# Prevent simultaneous deployments to the same environment.
 concurrency:
   group: terraform-${{ inputs.target_environment }}
   cancel-in-progress: false
 
 jobs:
   deploy:
-    name: Deploy ${{ inputs.component }} to ${{ inputs.target_environment }}
+    name: Deploy Terraform to ${{ inputs.target_environment }}
+
     runs-on: ubuntu-latest
 
+    # Only allow deployments from main.
     if: github.ref == 'refs/heads/main'
 
-    # Map deployment selection to GitHub Environment
-    environment: ${{ inputs.target_environment == 'dev' && 'terraform-plan-review' || 'terraform-prod' }}
+    # Map deployment selection to GitHub Environment.
+    environment:
+      name: ${{ inputs.target_environment == 'dev' && 'terraform-plan-review' || 'terraform-prod' }}
 
     permissions:
       contents: read
@@ -46,49 +58,116 @@ jobs:
     env:
       ARM_USE_OIDC: "true"
       ARM_USE_AZUREAD: "true"
+
       ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
       ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
       ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
 
       TARGET_ENV: ${{ inputs.target_environment }}
-      DEPLOY_COMPONENT: ${{ inputs.component }}
+
+      DEPLOY_CORE: ${{ inputs.deploy_core }}
+      DEPLOY_PROFILE: ${{ inputs.deploy_profile }}
+      DEPLOY_PUBLIC_API: ${{ inputs.deploy_public_api }}
 
     steps:
+
       # 1. Checkout
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 #v7.0.1
+        uses: actions/checkout@v4
         with:
           persist-credentials: false
 
       # 2. Install Terraform
       - name: Setup Terraform
-        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd #v3.1.2
+        uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: 1.11.4
+          terraform_wrapper: false
 
-      # 3. Deploy selected Terraform components
-      - name: Terraform Deployment
+      # 3. Determine deployment components
+      - name: Determine deployment components
+        id: selection
+        shell: bash
         run: |
-          terraform force-unlock f819948c-8a82-9acd-5d16-0dbb4746b54d
+          set -euo pipefail
 
-          # Determine deployment order
-          case "$DEPLOY_COMPONENT" in
-            all)
-              COMPONENTS=(core profile public-api)
-              ;;
-            core|profile|public-api)
-              COMPONENTS=("$DEPLOY_COMPONENT")
+          COMPONENTS=()
+
+          [[ "$DEPLOY_CORE" == "true" ]] &&
+            COMPONENTS+=(core)
+
+          [[ "$DEPLOY_PROFILE" == "true" ]] &&
+            COMPONENTS+=(profile)
+
+          [[ "$DEPLOY_PUBLIC_API" == "true" ]] &&
+            COMPONENTS+=(public-api)
+
+          if [[ ${#COMPONENTS[@]} -eq 0 ]]; then
+            echo "::error::No Terraform components selected."
+            exit 1
+          fi
+
+          echo "Selected components:"
+          printf '%s\n' "${COMPONENTS[@]}"
+
+          # Pass selected components to the deployment step.
+          printf 'components=%s\n' \
+            "$(IFS=,; echo "${COMPONENTS[*]}")" \
+            >> "$GITHUB_OUTPUT"
+
+      # 4. Deploy selected Terraform components
+      - name: Terraform Deployment
+        shell: bash
+        env:
+          COMPONENTS: ${{ steps.selection.outputs.components }}
+        run: |
+          set -Eeuo pipefail
+
+          # Restrict permissions on generated Terraform files.
+          umask 077
+
+          # Verify Azure configuration.
+          : "${ARM_CLIENT_ID:?Missing AZURE_CLIENT_ID}"
+          : "${ARM_TENANT_ID:?Missing AZURE_TENANT_ID}"
+          : "${ARM_SUBSCRIPTION_ID:?Missing AZURE_SUBSCRIPTION_ID}"
+
+          # Validate environment.
+          case "$TARGET_ENV" in
+            dev|prod)
               ;;
             *)
-              echo "Invalid component selected"
+              echo "::error::Invalid deployment environment."
               exit 1
               ;;
           esac
 
-          # Deploy each selected component
-          for COMPONENT in "${COMPONENTS[@]}"; do
+          # Remove generated plan files on exit.
+          cleanup() {
+            find infrastructure \
+              -type f \
+              -name tfplan \
+              -delete 2>/dev/null || true
+          }
+
+          trap cleanup EXIT
+
+          # Deploy each selected component sequentially.
+          IFS=',' read -ra SELECTED_COMPONENTS <<< "$COMPONENTS"
+
+          for COMPONENT in "${SELECTED_COMPONENTS[@]}"; do
+
+            # Strict component allowlist.
+            case "$COMPONENT" in
+              core|profile|public-api)
+                ;;
+              *)
+                echo "::error::Invalid component: $COMPONENT"
+                exit 1
+                ;;
+            esac
 
             echo "=================================="
             echo "Deploying: $COMPONENT"
@@ -99,40 +178,48 @@ jobs:
             VAR_FILE="../environments/$TARGET_ENV/$COMPONENT.tfvars"
             BACKEND_FILE="backend.$TARGET_ENV.hcl"
 
-            # Check required files
+            # Check required files.
             test -d "$TF_DIR" || {
-              echo "Terraform directory not found: $TF_DIR"
+              echo "::error::Terraform directory not found: $TF_DIR"
               exit 1
             }
 
             test -f "$TF_DIR/$BACKEND_FILE" || {
-              echo "Backend file not found: $TF_DIR/$BACKEND_FILE"
+              echo "::error::Backend file not found: $TF_DIR/$BACKEND_FILE"
               exit 1
             }
 
             test -f "infrastructure/environments/$TARGET_ENV/$COMPONENT.tfvars" || {
-              echo "Variables file not found for $COMPONENT"
+              echo "::error::Variables file not found for $COMPONENT"
               exit 1
             }
 
-            # Initialise
+            # Initialise Terraform.
             terraform -chdir="$TF_DIR" init \
+              -input=false \
+              -lockfile=readonly \
               -backend-config="$BACKEND_FILE"
 
-            # Format check
-            terraform -chdir="$TF_DIR" fmt -check -recursive
+            # Check formatting.
+            terraform -chdir="$TF_DIR" fmt \
+              -check \
+              -recursive
 
-            # Validate
+            # Validate configuration.
             terraform -chdir="$TF_DIR" validate
 
-            # Generate plan
+            # Generate deployment plan.
             terraform -chdir="$TF_DIR" plan \
+              -input=false \
+              -lock-timeout=5m \
               -var-file="$VAR_FILE" \
               -out=tfplan
 
-            # Apply
+            # Apply the exact saved plan.
             terraform -chdir="$TF_DIR" apply \
-              -auto-approve tfplan
+              -input=false \
+              -lock-timeout=5m \
+              tfplan
 
             echo "Successfully deployed $COMPONENT"
 
