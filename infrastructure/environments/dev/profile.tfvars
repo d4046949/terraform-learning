@@ -1,2 +1,2 @@
 environment = "dev"
-app_name    = "profile"
+app_name    = "jr01-profile"
