@@ -1,2 +1,2 @@
 environment = "dev"
-app         = "profile"
+app_name    = "profile"
