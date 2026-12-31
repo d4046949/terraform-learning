@@ -59,6 +59,8 @@ jobs:
       # 1. Checkout
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # 2. Install Terraform
       - name: Setup Terraform
