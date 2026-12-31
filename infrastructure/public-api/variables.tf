@@ -1,9 +1,7 @@
 variable "app_name" {
-  type    = string
-  default = "jr01-public-api"
+  type = string
 }
 
 variable "environment" {
-  type    = string
-  default = "dev"
+  type = string
 }
