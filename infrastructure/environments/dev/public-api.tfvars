@@ -1,2 +1,2 @@
 environment = "dev"
-app         = "jr01-public-api"
+app_name    = "jr01-public-api"
