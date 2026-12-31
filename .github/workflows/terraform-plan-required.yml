@@ -23,7 +23,7 @@ jobs:
     steps:
       - name: Check whether Terraform changed
         id: changes
-        uses: actions/github-script@v7
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 #v9.0.0
         with:
           script: |
             const files = await github.paginate(
@@ -43,7 +43,7 @@ jobs:
 
       - name: Create pending plan status
         if: steps.changes.outputs.changed == 'true'
-        uses: actions/github-script@v7
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 #v9.0.0
         with:
           script: |
             await github.rest.repos.createCommitStatus({
@@ -57,7 +57,7 @@ jobs:
 
       - name: No Terraform changes
         if: steps.changes.outputs.changed != 'true'
-        uses: actions/github-script@v7
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 #v9.0.0
         with:
           script: |
             await github.rest.repos.createCommitStatus({
