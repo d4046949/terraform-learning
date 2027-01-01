@@ -39,8 +39,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    name: Deploy Terraform to ${{ inputs.target_environment }}
+  what-if:
+    name: What-if (plan) Terraform to ${{ inputs.target_environment }}
 
     runs-on: ubuntu-latest
 
@@ -49,7 +49,13 @@ jobs:
 
     # Map deployment selection to GitHub Environment.
     environment:
-      name: ${{ inputs.target_environment == 'dev' && 'terraform-plan-review' || 'terraform-prod' }}
+      name: >-
+        ${{
+          fromJSON('{
+            "dev": "dev-terraform-what-if",
+            "prod": "production-terraform-what-if"
+          }')[inputs.target_environment]
+        }}
 
     permissions:
       contents: read
