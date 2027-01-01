@@ -39,6 +39,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+
+  # ==========================================
+  # 1. TERRAFORM WHAT-IF / PLAN
+  # ==========================================
+
   what-if:
     name: What-if (plan) Terraform to ${{ inputs.target_environment }}
 
@@ -47,15 +52,9 @@ jobs:
     # Only allow deployments from main.
     if: github.ref == 'refs/heads/main'
 
-    # Map deployment selection to GitHub Environment.
+    # Environment-specific planning credentials.
     environment:
-      name: >-
-        ${{
-          fromJSON('{
-            "dev": "dev-terraform-what-if",
-            "prod": "production-terraform-what-if"
-          }')[inputs.target_environment]
-        }}
+      name: ${{ fromJSON('{"dev":"dev-terraform-plan","prod":"production-terraform-plan"}')[inputs.target_environment] }}
 
     permissions:
       contents: read
@@ -78,17 +77,20 @@ jobs:
       DEPLOY_PROFILE: ${{ inputs.deploy_profile }}
       DEPLOY_PUBLIC_API: ${{ inputs.deploy_public_api }}
 
+    outputs:
+      components: ${{ steps.selection.outputs.components }}
+
     steps:
 
       # 1. Checkout
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 #v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       # 2. Install Terraform
       - name: Setup Terraform
-        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e #v4.0.1
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
           terraform_version: 1.11.4
 
@@ -118,20 +120,17 @@ jobs:
           echo "Selected components:"
           printf '%s\n' "${COMPONENTS[@]}"
 
-          # Pass selected components to the deployment step.
           printf 'components=%s\n' \
             "$(IFS=,; echo "${COMPONENTS[*]}")" \
             >> "$GITHUB_OUTPUT"
 
-      # 4. Deploy selected Terraform components
-      - name: Terraform Deployment
+      # 4. Generate Terraform plans
+      - name: Terraform Plan
         shell: bash
         env:
           COMPONENTS: ${{ steps.selection.outputs.components }}
         run: |
           set -Eeuo pipefail
-
-          # Restrict permissions on generated Terraform files.
           umask 077
 
           # Verify Azure configuration.
@@ -149,17 +148,7 @@ jobs:
               ;;
           esac
 
-          # Remove generated plan files on exit.
-          cleanup() {
-            find infrastructure \
-              -type f \
-              -name tfplan \
-              -delete 2>/dev/null || true
-          }
-
-          trap cleanup EXIT
-
-          # Deploy each selected component sequentially.
+          # Process selected components.
           IFS=',' read -ra SELECTED_COMPONENTS <<< "$COMPONENTS"
 
           for COMPONENT in "${SELECTED_COMPONENTS[@]}"; do
@@ -175,7 +164,7 @@ jobs:
             esac
 
             echo "=================================="
-            echo "Deploying: $COMPONENT"
+            echo "Planning: $COMPONENT"
             echo "Environment: $TARGET_ENV"
             echo "=================================="
 
@@ -213,12 +202,167 @@ jobs:
             # Validate configuration.
             terraform -chdir="$TF_DIR" validate
 
-            # Generate deployment plan.
+            # Generate saved deployment plan.
             terraform -chdir="$TF_DIR" plan \
               -input=false \
               -lock-timeout=5m \
               -var-file="$VAR_FILE" \
               -out=tfplan
+
+            # Generate readable plan for review.
+            terraform -chdir="$TF_DIR" show \
+              -no-color tfplan \
+              > "$TF_DIR/tfplan.txt"
+
+            echo "Successfully generated plan for $COMPONENT"
+
+          done
+
+          echo "=================================="
+          echo "Terraform planning completed"
+          echo "=================================="
+
+      # 5. Upload plans for review and deployment
+      - name: Upload Terraform Plans
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: terraform-plans
+          path: |
+            infrastructure/**/tfplan
+            infrastructure/**/tfplan.txt
+          retention-days: 1
+          if-no-files-found: error
+
+
+  # ==========================================
+  # 2. TERRAFORM APPLY
+  # ==========================================
+
+  deploy:
+    name: Terraform Apply to ${{ inputs.target_environment }}
+
+    needs: what-if
+
+    runs-on: ubuntu-latest
+
+    if: github.ref == 'refs/heads/main'
+
+    # Environment-specific deployment credentials
+    # and required approval gate.
+    environment:
+      name: ${{ fromJSON('{"dev":"dev-terraform-deploy","prod":"production-terraform-deploy"}')[inputs.target_environment] }}
+
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_USE_AZUREAD: "true"
+
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+
+      TARGET_ENV: ${{ inputs.target_environment }}
+
+      COMPONENTS: ${{ needs.what-if.outputs.components }}
+
+    steps:
+
+      # 1. Checkout
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # 2. Install Terraform
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.11.4
+
+      # 3. Download saved Terraform plans
+      - name: Download Terraform Plans
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: terraform-plans
+          path: infrastructure
+
+      # 4. Apply saved Terraform plans
+      - name: Terraform Apply
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+
+          # Remove generated plan files on exit.
+          cleanup() {
+            find infrastructure \
+              -type f \
+              \( -name tfplan -o -name tfplan.txt \) \
+              -delete 2>/dev/null || true
+          }
+
+          trap cleanup EXIT
+
+          # Verify Azure configuration.
+          : "${ARM_CLIENT_ID:?Missing AZURE_CLIENT_ID}"
+          : "${ARM_TENANT_ID:?Missing AZURE_TENANT_ID}"
+          : "${ARM_SUBSCRIPTION_ID:?Missing AZURE_SUBSCRIPTION_ID}"
+
+          # Validate environment.
+          case "$TARGET_ENV" in
+            dev|prod)
+              ;;
+            *)
+              echo "::error::Invalid deployment environment."
+              exit 1
+              ;;
+          esac
+
+          # Process selected components.
+          IFS=',' read -ra SELECTED_COMPONENTS <<< "$COMPONENTS"
+
+          for COMPONENT in "${SELECTED_COMPONENTS[@]}"; do
+
+            # Strict component allowlist.
+            case "$COMPONENT" in
+              core|profile|public-api)
+                ;;
+              *)
+                echo "::error::Invalid component: $COMPONENT"
+                exit 1
+                ;;
+            esac
+
+            echo "=================================="
+            echo "Deploying: $COMPONENT"
+            echo "Environment: $TARGET_ENV"
+            echo "=================================="
+
+            TF_DIR="infrastructure/$COMPONENT"
+            BACKEND_FILE="backend.$TARGET_ENV.hcl"
+
+            # Check required files.
+            test -f "$TF_DIR/tfplan" || {
+              echo "::error::Terraform plan not found for $COMPONENT"
+              exit 1
+            }
+
+            test -f "$TF_DIR/$BACKEND_FILE" || {
+              echo "::error::Backend file not found: $TF_DIR/$BACKEND_FILE"
+              exit 1
+            }
+
+            # Initialise Terraform.
+            terraform -chdir="$TF_DIR" init \
+              -input=false \
+              -lockfile=readonly \
+              -backend-config="$BACKEND_FILE"
 
             # Apply the exact saved plan.
             terraform -chdir="$TF_DIR" apply \
