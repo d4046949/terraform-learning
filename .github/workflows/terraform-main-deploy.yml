@@ -185,7 +185,7 @@ jobs:
               -f description="Waiting for deployment approval or execution" \
               >/dev/null
 
-            DEPLOYMENT_IDS=$(printf '%s' "$DEPLOYMENT_IDS" | jq \
+            DEPLOYMENT_IDS=$(printf '%s' "$DEPLOYMENT_IDS" | jq -c \
               --arg component "$COMPONENT" \
               --arg id "$DEPLOYMENT_ID" \
               '. + {($component): $id}')
