@@ -38,55 +38,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  register-deployments:
-    name: Register GitHub Deployments
-    needs: [what-if, deploy]
 
-    if: success() && github.ref == 'refs/heads/main'
-
-    runs-on: ubuntu-latest
-
-    permissions:
-      deployments: write
-      contents: read
-
-    steps:
-      - name: Register selected components
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPOSITORY: ${{ github.repository }}
-          GH_SHA: ${{ github.sha }}
-          TARGET_ENV: ${{ inputs.target_environment }}
-          COMPONENTS: ${{ needs.what-if.outputs.components }}
-          RUN_ID: ${{ github.run_id }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          IFS=',' read -ra SELECTED <<< "$COMPONENTS"
-
-          for COMPONENT in "${SELECTED[@]}"; do
-
-            DEPLOYMENT_ID=$(gh api \
-              --method POST \
-              "repos/$GH_REPOSITORY/deployments" \
-              -f ref="$GH_SHA" \
-              -f environment="$TARGET_ENV" \
-              -f task="terraform:$COMPONENT" \
-              -f description="Deploy $COMPONENT to $TARGET_ENV" \
-              -F auto_merge=false \
-              -F required_contexts[] \
-              -F production_environment="$([[ "$TARGET_ENV" == "prod" ]] && echo true || echo false)" \
-              --jq '.id')
-
-            gh api \
-              --method POST \
-              "repos/$GH_REPOSITORY/deployments/$DEPLOYMENT_ID/statuses" \
-              -f state=success \
-              -f description="$COMPONENT successfully deployed to $TARGET_ENV" \
-              -f log_url="https://github.com/$GH_REPOSITORY/actions/runs/$RUN_ID"
-
-          done
   # ==========================================
   # 1. TERRAFORM WHAT-IF / PLAN
   # ==========================================
