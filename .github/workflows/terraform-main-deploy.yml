@@ -53,7 +53,7 @@ jobs:
 
     # Environment-specific planning credentials.
     environment:
-      name: ${{ fromJSON('{"dev":"dev-terraform-plan","prod":"production-terraform-plan"}')[inputs.target_environment] }}
+      name: ${{ fromJSON('{"dev":"dev-terraform-what-if","prod":"production-terraform-what-if"}')[inputs.target_environment] }}
 
     permissions:
       contents: read
