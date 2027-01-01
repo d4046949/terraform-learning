@@ -249,7 +249,7 @@ jobs:
     # Environment-specific deployment credentials
     # and required approval gate.
     environment:
-      name: ${{ fromJSON('{"dev":"dev-terraform-deploy","prod":"production-terraform-deploy"}')[inputs.target_environment] }}
+      name: ${{ fromJSON('{"dev":"dev-exploring-terraform","prod":"production-terraform-what-if"}')[inputs.target_environment] }}
 
     permissions:
       contents: read
