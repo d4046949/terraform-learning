@@ -40,38 +40,15 @@ concurrency:
 jobs:
 
   # ==========================================
-  # 1. TERRAFORM WHAT-IF / PLAN
+  # 1. DETERMINE SELECTED COMPONENTS
   # ==========================================
 
-  what-if:
-    name: What-if (plan) Terraform to ${{ inputs.target_environment }}
-
+  select-components:
+    name: Determine deployment components
     runs-on: ubuntu-latest
-
-    # Only allow deployments from main.
     if: github.ref == 'refs/heads/main'
 
-    # Environment-specific planning credentials.
-    environment:
-      name: ${{ fromJSON('{"dev":"dev-terraform-what-if","prod":"production-terraform-what-if"}')[inputs.target_environment] }}
-
-    permissions:
-      contents: read
-      id-token: write
-
     env:
-      ARM_USE_OIDC: "true"
-      ARM_USE_AZUREAD: "true"
-
-      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
-      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
-      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-
-      TF_IN_AUTOMATION: "true"
-      TF_INPUT: "false"
-
-      TARGET_ENV: ${{ inputs.target_environment }}
-
       DEPLOY_CORE: ${{ inputs.deploy_core }}
       DEPLOY_PROFILE: ${{ inputs.deploy_profile }}
       DEPLOY_PUBLIC_API: ${{ inputs.deploy_public_api }}
@@ -80,20 +57,6 @@ jobs:
       components: ${{ steps.selection.outputs.components }}
 
     steps:
-
-      # 1. Checkout
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # 2. Install Terraform
-      - name: Setup Terraform
-        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
-        with:
-          terraform_version: 1.11.4
-
-      # 3. Determine deployment components
       - name: Determine deployment components
         id: selection
         shell: bash
@@ -123,11 +86,168 @@ jobs:
             "$(IFS=,; echo "${COMPONENTS[*]}")" \
             >> "$GITHUB_OUTPUT"
 
-      # 4. Generate Terraform plans
+
+  # ==========================================
+  # 2. REGISTER PENDING GITHUB DEPLOYMENTS
+  # ==========================================
+
+  register-pending:
+    name: Register pending component deployments
+    needs: select-components
+    if: success() && github.ref == 'refs/heads/main'
+
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      deployments: write
+
+    outputs:
+      deployment_ids: ${{ steps.register.outputs.deployment_ids }}
+
+    steps:
+      - name: Register selected components as pending
+        id: register
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}
+          GH_SHA: ${{ github.sha }}
+          TARGET_ENV: ${{ inputs.target_environment }}
+          COMPONENTS: ${{ needs.select-components.outputs.components }}
+        run: |
+          set -Eeuo pipefail
+
+          DEPLOYMENT_IDS='{}'
+          CREATED_IDS=()
+
+          # If registration fails part-way through, close any records already created.
+          cleanup_pending() {
+            local exit_code=$?
+            if [[ $exit_code -ne 0 ]]; then
+              for deployment_id in "${CREATED_IDS[@]}"; do
+                gh api --method POST \
+                  "repos/$GH_REPOSITORY/deployments/$deployment_id/statuses" \
+                  -f state=error \
+                  -f description="Deployment registration did not complete" \
+                  >/dev/null || true
+              done
+            fi
+          }
+          trap cleanup_pending EXIT
+
+          IFS=',' read -ra SELECTED_COMPONENTS <<< "$COMPONENTS"
+
+          for COMPONENT in "${SELECTED_COMPONENTS[@]}"; do
+            case "$COMPONENT" in
+              core|profile|public-api) ;;
+              *)
+                echo "::error::Invalid component: $COMPONENT"
+                exit 1
+                ;;
+            esac
+
+            echo "Registering pending deployment: $COMPONENT -> $TARGET_ENV"
+
+            PRODUCTION_ENVIRONMENT=false
+            if [[ "$TARGET_ENV" == "prod" ]]; then
+              PRODUCTION_ENVIRONMENT=true
+            fi
+
+            PAYLOAD=$(jq -n \
+              --arg ref "$GH_SHA" \
+              --arg environment "$TARGET_ENV" \
+              --arg task "terraform:$COMPONENT" \
+              --arg description "Pending deployment of $COMPONENT to $TARGET_ENV" \
+              --argjson production_environment "$PRODUCTION_ENVIRONMENT" \
+              '{
+                ref: $ref,
+                environment: $environment,
+                task: $task,
+                description: $description,
+                required_contexts: [],
+                auto_merge: false,
+                production_environment: $production_environment
+              }')
+
+            DEPLOYMENT_ID=$(printf '%s' "$PAYLOAD" | gh api \
+              --method POST \
+              "repos/$GH_REPOSITORY/deployments" \
+              --input - \
+              --jq '.id')
+
+            CREATED_IDS+=("$DEPLOYMENT_ID")
+
+            gh api \
+              --method POST \
+              "repos/$GH_REPOSITORY/deployments/$DEPLOYMENT_ID/statuses" \
+              -f state=pending \
+              -f description="Waiting for deployment approval or execution" \
+              >/dev/null
+
+            DEPLOYMENT_IDS=$(printf '%s' "$DEPLOYMENT_IDS" | jq \
+              --arg component "$COMPONENT" \
+              --arg id "$DEPLOYMENT_ID" \
+              '. + {($component): $id}')
+          done
+
+          echo "deployment_ids=$DEPLOYMENT_IDS" >> "$GITHUB_OUTPUT"
+          trap - EXIT
+
+
+  # ==========================================
+  # 3. TERRAFORM WHAT-IF / PLAN
+  # ==========================================
+
+  what-if:
+    name: What-if (plan) Terraform to ${{ inputs.target_environment }}
+
+    runs-on: ubuntu-latest
+    needs: [select-components, register-pending]
+
+    # Only allow deployments from main.
+    if: github.ref == 'refs/heads/main'
+
+    # Environment-specific planning credentials.
+    environment:
+      name: ${{ fromJSON('{"dev":"dev-terraform-what-if","prod":"production-terraform-what-if"}')[inputs.target_environment] }}
+
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_USE_AZUREAD: "true"
+
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+
+      TARGET_ENV: ${{ inputs.target_environment }}
+
+    steps:
+
+      # 1. Checkout
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # 2. Install Terraform
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.11.4
+
+      # Generate Terraform plans
       - name: Terraform Plan
         shell: bash
         env:
-          COMPONENTS: ${{ steps.selection.outputs.components }}
+          COMPONENTS: ${{ needs.select-components.outputs.components }}
         run: |
           set -Eeuo pipefail
           umask 077
@@ -221,7 +341,7 @@ jobs:
           echo "Terraform planning completed"
           echo "=================================="
 
-      # 5. Upload plans for review and deployment
+      # Upload plans for review and deployment
       - name: Upload Terraform Plans
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -233,14 +353,15 @@ jobs:
           if-no-files-found: error
 
 
+
   # ==========================================
-  # 2. TERRAFORM APPLY
+  # 4. TERRAFORM APPLY
   # ==========================================
 
   deploy:
     name: Terraform Apply to ${{ inputs.target_environment }}
 
-    needs: what-if
+    needs: [select-components, register-pending, what-if]
 
     runs-on: ubuntu-latest
 
@@ -254,6 +375,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      deployments: write
 
     env:
       ARM_USE_OIDC: "true"
@@ -268,7 +390,7 @@ jobs:
 
       TARGET_ENV: ${{ inputs.target_environment }}
 
-      COMPONENTS: ${{ needs.what-if.outputs.components }}
+      COMPONENTS: ${{ needs.select-components.outputs.components }}
 
     steps:
 
@@ -291,29 +413,28 @@ jobs:
           name: terraform-plans
           path: infrastructure
 
-      # 4. Apply saved Terraform plans
+      # Apply each saved plan and update its GitHub deployment independently.
       - name: Terraform Apply
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}
+          DEPLOYMENT_IDS: ${{ needs.register-pending.outputs.deployment_ids }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           set -Eeuo pipefail
           umask 077
 
-          # Remove generated plan files on exit.
           cleanup() {
             find infrastructure \
               -type f \
               \( -name tfplan -o -name tfplan.txt \) \
               -delete 2>/dev/null || true
           }
-
-          trap cleanup EXIT
-
-          # Verify Azure configuration.
           : "${ARM_CLIENT_ID:?Missing AZURE_CLIENT_ID}"
           : "${ARM_TENANT_ID:?Missing AZURE_TENANT_ID}"
           : "${ARM_SUBSCRIPTION_ID:?Missing AZURE_SUBSCRIPTION_ID}"
 
-          # Validate environment.
           case "$TARGET_ENV" in
             dev|prod)
               ;;
@@ -323,12 +444,64 @@ jobs:
               ;;
           esac
 
-          # Process selected components.
+          declare -A COMPONENT_STATUS=()
+
+          update_deployment_status() {
+            local component="$1"
+            local state="$2"
+            local description="$3"
+            local deployment_id
+
+            deployment_id=$(printf '%s' "$DEPLOYMENT_IDS" |
+              jq -r --arg component "$component" '.[$component] // empty')
+
+            if [[ -z "$deployment_id" ]]; then
+              echo "::error::No GitHub deployment ID found for $component"
+              return 1
+            fi
+
+            gh api \
+              --method POST \
+              "repos/$GH_REPOSITORY/deployments/$deployment_id/statuses" \
+              -f state="$state" \
+              -f description="$description" \
+              -f log_url="https://github.com/$GH_REPOSITORY/actions/runs/$RUN_ID" \
+              >/dev/null
+          }
+
+          # If the job exits unexpectedly, close any selected component that
+          # has not already received a terminal status.
+          finalize_pending_deployments() {
+            local exit_code="$1"
+            local component
+
+            for component in core profile public-api; do
+              if [[ -n "${COMPONENT_STATUS[$component]:-}" ]]; then
+                continue
+              fi
+
+              if printf '%s' "$DEPLOYMENT_IDS" |
+                  jq -e --arg component "$component" 'has($component)' >/dev/null; then
+                update_deployment_status \
+                  "$component" \
+                  error \
+                  "Deployment did not complete (workflow exit code: $exit_code)" \
+                  || true
+              fi
+            done
+          }
+          cleanup_and_finalize() {
+            local exit_code=$?
+            trap - EXIT
+            finalize_pending_deployments "$exit_code"
+            cleanup
+            exit "$exit_code"
+          }
+          trap cleanup_and_finalize EXIT
+
           IFS=',' read -ra SELECTED_COMPONENTS <<< "$COMPONENTS"
 
           for COMPONENT in "${SELECTED_COMPONENTS[@]}"; do
-
-            # Strict component allowlist.
             case "$COMPONENT" in
               core|profile|public-api)
                 ;;
@@ -346,33 +519,127 @@ jobs:
             TF_DIR="infrastructure/$COMPONENT"
             BACKEND_FILE="backend.$TARGET_ENV.hcl"
 
-            # Check required files.
-            test -f "$TF_DIR/tfplan" || {
+            if [[ ! -f "$TF_DIR/tfplan" ]]; then
               echo "::error::Terraform plan not found for $COMPONENT"
+              update_deployment_status "$COMPONENT" failure "Terraform plan not found" || true
+              COMPONENT_STATUS[$COMPONENT]=failure
               exit 1
-            }
+            fi
 
-            test -f "$TF_DIR/$BACKEND_FILE" || {
+            if [[ ! -f "$TF_DIR/$BACKEND_FILE" ]]; then
               echo "::error::Backend file not found: $TF_DIR/$BACKEND_FILE"
+              update_deployment_status "$COMPONENT" failure "Terraform backend file not found" || true
+              COMPONENT_STATUS[$COMPONENT]=failure
               exit 1
-            }
+            fi
 
-            # Initialise Terraform.
-            terraform -chdir="$TF_DIR" init \
+            # This component is now actively entering its apply sequence.
+            update_deployment_status \
+              "$COMPONENT" \
+              in_progress \
+              "$COMPONENT Terraform apply is starting"
+
+            if ! terraform -chdir="$TF_DIR" init \
               -input=false \
               -lockfile=readonly \
-              -backend-config="$BACKEND_FILE"
+              -backend-config="$BACKEND_FILE"; then
+              update_deployment_status \
+                "$COMPONENT" \
+                failure \
+                "$COMPONENT Terraform initialisation failed" || true
+              COMPONENT_STATUS[$COMPONENT]=failure
+              exit 1
+            fi
 
-            # Apply the exact saved plan.
-            terraform -chdir="$TF_DIR" apply \
+            if terraform -chdir="$TF_DIR" apply \
               -input=false \
               -lock-timeout=5m \
-              tfplan
+              tfplan; then
 
-            echo "Successfully deployed $COMPONENT"
+              update_deployment_status \
+                "$COMPONENT" \
+                success \
+                "$COMPONENT successfully deployed to $TARGET_ENV"
 
+              COMPONENT_STATUS[$COMPONENT]=success
+              echo "Successfully deployed $COMPONENT"
+
+            else
+              APPLY_EXIT_CODE=$?
+              update_deployment_status \
+                "$COMPONENT" \
+                failure \
+                "$COMPONENT deployment failed (exit code: $APPLY_EXIT_CODE)" || true
+
+              COMPONENT_STATUS[$COMPONENT]=failure
+              exit "$APPLY_EXIT_CODE"
+            fi
           done
 
           echo "=================================="
           echo "Terraform deployment completed"
           echo "=================================="
+
+
+  # ==========================================
+  # 5. CLOSE ANY DEPLOYMENTS LEFT NON-TERMINAL
+  # ==========================================
+
+  close-unfinished-deployments:
+    name: Close unfinished GitHub deployments
+    needs: [select-components, register-pending, what-if, deploy]
+    if: always() && needs.register-pending.result == 'success'
+
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      deployments: write
+
+    steps:
+      - name: Close pending or in-progress records
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}
+          DEPLOYMENT_IDS: ${{ needs.register-pending.outputs.deployment_ids }}
+          PLAN_RESULT: ${{ needs.what-if.result }}
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -Eeuo pipefail
+
+          if [[ "$PLAN_RESULT" == "cancelled" || "$DEPLOY_RESULT" == "cancelled" ]]; then
+            FINAL_STATE="error"
+            DESCRIPTION="Deployment workflow was cancelled"
+          elif [[ "$PLAN_RESULT" != "success" ]]; then
+            FINAL_STATE="failure"
+            DESCRIPTION="Terraform plan did not complete successfully"
+          elif [[ "$DEPLOY_RESULT" != "success" ]]; then
+            FINAL_STATE="failure"
+            DESCRIPTION="Terraform deployment did not complete successfully"
+          else
+            FINAL_STATE="error"
+            DESCRIPTION="Deployment status could not be finalised"
+          fi
+
+          while IFS=$'\t' read -r COMPONENT DEPLOYMENT_ID; do
+            CURRENT_STATE=$(gh api \
+              "repos/$GH_REPOSITORY/deployments/$DEPLOYMENT_ID/statuses" \
+              --jq '.[0].state // "pending"')
+
+            if [[ "$CURRENT_STATE" == "pending" || "$CURRENT_STATE" == "in_progress" ]]; then
+              echo "Closing unfinished deployment for $COMPONENT (state: $CURRENT_STATE)"
+
+              gh api \
+                --method POST \
+                "repos/$GH_REPOSITORY/deployments/$DEPLOYMENT_ID/statuses" \
+                -f state="$FINAL_STATE" \
+                -f description="$DESCRIPTION" \
+                -f log_url="https://github.com/$GH_REPOSITORY/actions/runs/$RUN_ID" \
+                >/dev/null
+            fi
+          done < <(
+            printf '%s' "$DEPLOYMENT_IDS" |
+            jq -r 'to_entries[] | [.key, .value] | @tsv'
+          )
